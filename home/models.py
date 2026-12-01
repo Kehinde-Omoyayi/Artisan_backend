@@ -20,19 +20,33 @@ from .profile_links import (
 )
 
 
-class CustomUserManager(BaseUserManager):
+class CustomUserQuerySet(models.QuerySet):
+    def delete(self):
+        raise ValidationError(
+            "Physical user deletion is disabled. "
+            "Use the account anonymisation process."
+        )
+
+
+class CustomUserManager(BaseUserManager.from_queryset(CustomUserQuerySet)):
+
     def create_user(self, email, first_name, last_name, password=None, **kwargs):
         if not email:
             raise ValueError("Email is Required")
+
         email = self.normalize_email(email)
         user = self.model(
-            email=email, first_name=first_name, last_name=last_name, **kwargs
+            email=email,
+            first_name=first_name,
+            last_name=last_name,
+            **kwargs,
         )
         user.set_password(password)
         user.save(using=self._db)
         return user
 
-    def create_superuser(self, email, first_name, last_name, password=None, **kwargs):
+    def create_superuser(self, email, first_name, last_name,
+                         password=None, **kwargs):
         user = self.create_user(
             email=email,
             first_name=first_name,
@@ -48,18 +62,33 @@ class CustomUserManager(BaseUserManager):
 
 
 class CustomUser(AbstractBaseUser, PermissionsMixin):
+
     email = models.EmailField(unique=True)
     first_name = models.CharField(max_length=40)
     last_name = models.CharField(max_length=40)
-    phone_number = models.CharField(max_length=20, null=True, blank=True, unique=True)
+    phone_number = models.CharField(
+        max_length=20, null=True, blank=True, unique=True
+    )
+
     is_active = models.BooleanField(default=False)
     is_staff = models.BooleanField(default=False)
-    # True once the registered email address has been proven by the account's
-    # own verification flow (registration OTP or a verified social login). It is
-    # what makes an account eligible for the protected support/appeal process.
     email_verified = models.BooleanField(default=False, db_index=True)
-    password_changed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    password_changed_at = models.DateTimeField(
+        null=True, blank=True, db_index=True
+    )
     token_version = models.PositiveIntegerField(default=1)
+
+    is_deleted = models.BooleanField(default=False, db_index=True)
+    deleted_at = models.DateTimeField(null=True, blank=True)
+    deletion_reason = models.TextField(blank=True)
+
+    deleted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="customer_accounts_anonymized",
+    )
 
     SECURITY_STATUS = [
         ("NORMAL", "Normal"),
@@ -68,38 +97,167 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
     ]
 
     security_status = models.CharField(
-        max_length=10, choices=SECURITY_STATUS, default="NORMAL"
+        max_length=10,
+        choices=SECURITY_STATUS,
+        default="NORMAL",
     )
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
     objects = CustomUserManager()
 
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = ["first_name", "last_name"]
 
     def save(self, *args, **kwargs):
-        """Timestamp every persisted password change, including Django admin changes."""
+        """Track every persisted password change."""
+
         update_fields = kwargs.get("update_fields")
-        password_is_being_saved = update_fields is None or "password" in update_fields
-        if not self.pk and self.password and self.password_changed_at is None:
+        password_is_being_saved = (
+            update_fields is None or "password" in update_fields
+        )
+
+        if not self.pk and self.password and not self.password_changed_at:
             self.password_changed_at = timezone.now()
+
         elif self.pk and password_is_being_saved:
             previous_password = (
-                type(self)
-                .objects.filter(pk=self.pk)
+                type(self).objects.filter(pk=self.pk)
                 .values_list("password", flat=True)
                 .first()
             )
-            if previous_password is not None and previous_password != self.password:
+
+            if (
+                previous_password is not None
+                and previous_password != self.password
+            ):
                 self.password_changed_at = timezone.now()
+
                 if update_fields is not None:
-                    kwargs["update_fields"] = set(update_fields) | {
-                        "password_changed_at"
-                    }
+                    kwargs["update_fields"] = (
+                        set(update_fields) | {"password_changed_at"}
+                    )
+
         return super().save(*args, **kwargs)
 
+    def anonymize_customer_account(self, *, actor=None, reason=""):
+        """
+        Disable and anonymise the account without deleting its database row.
+
+        Existing bookings, payments, conversations, offers and audit records
+        continue referencing the same user ID.
+        """
+
+        from django.db import transaction
+
+        if self.is_staff or self.is_superuser:
+            raise ValidationError(
+                "Staff and administrator accounts cannot be anonymised "
+                "through the customer deletion process."
+            )
+
+        with transaction.atomic():
+            user = (
+                type(self).objects.select_for_update()
+                .get(pk=self.pk)
+            )
+
+            if user.is_deleted:
+                return False
+
+            now = timezone.now()
+            old_email = user.email
+            anonymized_email = f"deleted+{user.pk}@deleted.invalid"
+
+            # Preserve the customer profile and its risk relationships.
+            customer_profile = (
+                CustomerProfile.objects.select_for_update()
+                .filter(user_id=user.pk)
+                .first()
+            )
+
+            if customer_profile:
+                customer_profile.anonymize()
+
+            # If this account also has an artisan profile, remove it from
+            # marketplace discovery before disabling its owner.
+            artisan_profile = (
+                ArtisanProfile.objects.select_for_update()
+                .filter(user_id=user.pk)
+                .first()
+            )
+
+            if artisan_profile and not artisan_profile.is_archived:
+                artisan_profile.archive(
+                    actor=actor,
+                    reason="Associated account anonymised",
+                )
+
+            # Remove external authentication links.
+            user.social_identities.all().delete()
+
+            # Revoke any outstanding protected support access.
+            user.support_access_grants.update(
+                email=anonymized_email,
+                code_expires_at=now,
+                session_expires_at=now,
+                session_revoked_at=now,
+            )
+
+            # Prevent queued email records from retaining the old address
+            # or reusable verification arguments.
+            EmailDelivery.objects.filter(
+                recipient_email=old_email,
+                status__in=[
+                    EmailDelivery.Status.QUEUED,
+                    EmailDelivery.Status.SENDING,
+                    EmailDelivery.Status.RETRYING,
+                ],
+            ).update(
+                status=EmailDelivery.Status.FAILED,
+                last_error="ACCOUNT_DELETED",
+                args=[],
+            )
+
+            EmailDelivery.objects.filter(
+                recipient_email=old_email
+            ).update(recipient_email="", args=[])
+
+            user.email = anonymized_email
+            user.first_name = "Deleted"
+            user.last_name = "Account"
+            user.phone_number = None
+
+            user.is_active = False
+            user.is_deleted = True
+            user.email_verified = False
+            user.security_status = "LOCKED"
+
+            user.deleted_at = now
+            user.deleted_by = (
+                actor if actor and actor.pk != user.pk else None
+            )
+            user.deletion_reason = (
+                reason.strip() or "Customer account deletion"
+            )
+
+            user.token_version += 1
+            user.last_login = None
+            user.set_unusable_password()
+
+            user.save()
+
+        self.refresh_from_db()
+        return True
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError(
+            "Physical user deletion is disabled. "
+            "Use anonymize_customer_account() instead."
+        )
+
     def get_full_name(self):
-        """Display name used by serializers, payment providers and notifications."""
         return f"{self.first_name} {self.last_name}".strip()
 
     def get_short_name(self):
@@ -107,7 +265,6 @@ class CustomUser(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self):
         return self.email
-
 
 class StaffSecurityProfile(models.Model):
     """Three registered prompts with one-way password hashes for their answers."""
@@ -217,7 +374,9 @@ class StaffPasswordResetToken(models.Model):
 class ArtisanProfile(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.OneToOneField(
-        CustomUser, on_delete=models.CASCADE, related_name="artisan_profile"
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name="artisan_profile",
     )
     business_name = models.CharField(max_length=150, blank=True)
     bio = models.TextField(blank=True)
@@ -275,6 +434,58 @@ class ArtisanProfile(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    is_archived = models.BooleanField(default=False, db_index=True)
+    archived_at = models.DateTimeField(null=True, blank=True)
+
+    archived_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="artisan_profiles_archived",
+    )
+
+    archive_reason = models.TextField(blank=True)
+
+
+    def archive(self, actor=None, reason=""):
+        if self.is_archived:
+            return False
+
+        self.is_archived = True
+        self.archived_at = timezone.now()
+        self.archived_by = actor
+        self.archive_reason = reason
+
+        self.save(update_fields=[
+            "is_archived",
+            "archived_at",
+            "archived_by",
+            "archive_reason",
+        ])
+        return True
+
+
+    def restore(self):
+        if not self.is_archived:
+            return False
+
+        self.is_archived = False
+
+        # Retain the last archive metadata for administrative reference.
+        self.save(update_fields=["is_archived", "updated_at"])
+        return True
+
+
+    @classmethod
+    def marketplace_available(cls):
+        return cls._default_manager.filter(
+            is_archived=False,
+            profile_status="ACTIVE",
+            user__is_active=True,
+            user__is_deleted=False,
+        )
 
     def clean(self):
         super().clean()
@@ -447,25 +658,46 @@ class ArtisanService(models.Model):
 
 
 class CustomerProfile(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+
     user = models.OneToOneField(
-        CustomUser, on_delete=models.CASCADE, related_name="customer_profile"
+        CustomUser,
+        on_delete=models.CASCADE,
+        related_name="customer_profile",
     )
+
     profile_photo = models.ImageField(
-        upload_to="customer_profiles/%Y/%m/", null=True, blank=True
+        upload_to="customer_profiles/%Y/%m/",
+        null=True,
+        blank=True,
     )
+
     date_of_birth = models.DateField(null=True, blank=True)
     country = models.CharField(max_length=100, blank=True)
     state = models.CharField(max_length=100, blank=True)
     area = models.CharField(max_length=150, blank=True)
 
-    # Frontend-owned catalogue: persist display values, not catalogue relationships.
-    nearest_institution = models.CharField(max_length=180, blank=True, default="")
-    nearest_institution_abbreviation = models.CharField(
-        max_length=160, blank=True, default=""
+    nearest_institution = models.CharField(
+        max_length=180,
+        blank=True,
+        default="",
     )
-    # Migration backup only; not a ForeignKey and never exposed as the selected value.
-    legacy_institution_id = models.UUIDField(null=True, blank=True, editable=False)
+
+    nearest_institution_abbreviation = models.CharField(
+        max_length=160,
+        blank=True,
+        default="",
+    )
+
+    legacy_institution_id = models.UUIDField(
+        null=True,
+        blank=True,
+        editable=False,
+    )
 
     GENDER_CHOICE = [
         ("M", "Male"),
@@ -473,8 +705,52 @@ class CustomerProfile(models.Model):
         ("N", "Prefer not to say"),
     ]
 
-    gender = models.CharField(max_length=1, choices=GENDER_CHOICE, default="N")
+    gender = models.CharField(
+        max_length=1,
+        choices=GENDER_CHOICE,
+        default="N",
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
+
+    def anonymize(self):
+        """Remove personal profile details without deleting the profile."""
+
+        from django.db import transaction
+
+        old_photo_name = (
+            self.profile_photo.name if self.profile_photo else ""
+        )
+        photo_storage = (
+            self.profile_photo.storage if self.profile_photo else None
+        )
+
+        self.profile_photo = None
+        self.date_of_birth = None
+        self.country = ""
+        self.state = ""
+        self.area = ""
+        self.nearest_institution = ""
+        self.nearest_institution_abbreviation = ""
+        self.legacy_institution_id = None
+        self.gender = "N"
+
+        self.save(update_fields=[
+            "profile_photo",
+            "date_of_birth",
+            "country",
+            "state",
+            "area",
+            "nearest_institution",
+            "nearest_institution_abbreviation",
+            "legacy_institution_id",
+            "gender",
+        ])
+
+        if old_photo_name and photo_storage:
+            transaction.on_commit(
+                lambda: photo_storage.delete(old_photo_name)
+            )
 
     def __str__(self):
         return f"{self.user.first_name} Customer Profile"

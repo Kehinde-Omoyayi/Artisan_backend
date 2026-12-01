@@ -1307,16 +1307,99 @@ def notify_request_not_interested(service_request, artisan):
 
 
 def notify_payout_batch(batch, state):
-    """One artisan notification per outgoing transfer, not per allocation."""
+    """Notify the artisan about one independent booking payout."""
+
     from decimal import Decimal
 
-    event, subject, message = {
-        "pending": (NotificationEvent.PAYOUT_PENDING, "Your combined payout was submitted", "Flutterwave has acknowledged your combined payout. We’ll confirm when it settles."),
-        "successful": (NotificationEvent.PAYOUT_SUCCESSFUL, "Your combined payout was confirmed", "Flutterwave confirmed one bank transfer for these earnings."),
-        "failed": (NotificationEvent.PAYOUT_FAILED, "Your combined payout requires review", "The transfer failed. Your individual earnings remain recorded. Contact support if you need help."),
-    }[state]
+    messages = {
+        "pending": (
+            NotificationEvent.PAYOUT_PENDING,
+            "Booking payout submitted",
+            "Your individual booking payout has been submitted to Flutterwave. "
+            "We will notify you when the bank transfer is confirmed.",
+        ),
+        "successful": (
+            NotificationEvent.PAYOUT_SUCCESSFUL,
+            "Booking payout completed",
+            "Flutterwave has confirmed your individual booking payout.",
+        ),
+        "failed": (
+            NotificationEvent.PAYOUT_FAILED,
+            "Booking payout requires attention",
+            "Flutterwave rejected the payout request for this booking. "
+            "Your artisan entitlement remains recorded and the payout "
+            "has not been confirmed as completed. Our support team "
+            "will review the issue. You do not need to submit another request.",
+        ),
+    }
+
+    if state not in messages:
+        raise ValueError(f"Unsupported payout notification state: {state}")
+
+    event, subject, message = messages[state]
     amount = Decimal(batch.amount_kobo) / 100
-    receipt = [{"kind": "payout_batch_receipt_pdf", "batch_id": str(batch.pk), "filename": f"payout-{batch.reference}.pdf"}]
-    schedule_email(event_key=f"{event}:batch:{batch.pk}", recipient=batch.artisan.user, subject=subject,
-                   message=f"{message} NGN {amount:,.2f} · {batch.reference}.", action_url="/payments/earnings/",
-                   attachments=receipt if state == "successful" else None)
+
+    allocation = (
+        batch.allocations
+        .select_related("release__payment")
+        .first()
+    )
+
+    booking_id = (
+        allocation.release.payment.booking_id
+        if allocation and allocation.release.payment
+        else None
+    )
+
+    event_time = (
+        batch.completed_at
+        or batch.submitted_at
+        or batch.updated_at
+    )
+
+    event_key = (
+        f"{event}:batch:{batch.pk}:"
+        f"{event_time.isoformat() if event_time else 'current'}"
+    )
+
+    receipt = [{
+        "kind": "payout_batch_receipt_pdf",
+        "batch_id": str(batch.pk),
+        "filename": f"payout-{batch.reference}.pdf",
+    }]
+
+    schedule_email(
+        event_key=event_key,
+        recipient=batch.artisan.user,
+        subject=subject,
+        message=(
+            f"{message} "
+            f"Amount: NGN {amount:,.2f}. "
+            f"Reference: {batch.reference}."
+        ),
+        action_url="/payments/earnings/",
+        action_label="View booking payout",
+        popup="toast" if state == "failed" else None,
+        extra_data={
+            "notification_kind": "booking_payout",
+            "payout_batch_id": str(batch.pk),
+            "payout_reference": batch.reference,
+            "payout_status": batch.status,
+            "booking_id": str(booking_id) if booking_id else "",
+        },
+        attachments=receipt if state == "successful" else None,
+    )
+
+    if state == "failed":
+        notify_support(
+            event_key=f"{event_key}:support",
+            subject=f"Booking payout requires review: {batch.reference}",
+            message=(
+                f"An individual artisan booking payout failed. "
+                f"Booking: {booking_id or 'Unavailable'}. "
+                f"Amount: NGN {amount:,.2f}. "
+                f"Reference: {batch.reference}. "
+                f"Batch ID: {batch.pk}. "
+                f"Finance review is required before another submission."
+            ),
+        )

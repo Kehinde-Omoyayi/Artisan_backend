@@ -6,7 +6,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Exists, OuterRef, Sum
 from django.utils import timezone
 
 from booking.models import Booking, BookingAdditionalOrder
@@ -211,58 +211,269 @@ def _lock_sources(rows, *, after_payment_locks=None):
     return locked
 
 
+
+def _protected_wallet_reserve(rows):
+
+    current_payment_ids = [
+        row.release.payment_id for row in rows
+    ]
+
+    full_protection_statuses = (
+        EscrowPayment.Status.HELD,
+        EscrowPayment.Status.DISPUTED,
+        EscrowPayment.Status.REFUND_PENDING,
+    )
+
+    # Full gross exposure for unrelated held or refundable payments.
+    full_protection = EscrowPayment.objects.filter(
+        status__in=full_protection_statuses,
+    ).exclude(
+        pk__in=current_payment_ids,
+    )
+
+    full_gross_kobo = (
+        full_protection.aggregate(
+            total=Sum("total_amount_kobo"),
+        )["total"] or 0
+    )
+
+    # Identify releases whose provider transfers are already acknowledged.
+    provider_encumbered = PayoutAllocation.objects.filter(
+        release__payment_id=OuterRef("pk"),
+        retired_at__isnull=True,
+        batch__status__in=(
+            B.SUBMITTED,
+            B.PROCESSING,
+        ),
+        batch__provider_transfer_id__isnull=False,
+    ).exclude(
+        batch__provider_transfer_id="",
+    )
+
+    # Other completed bookings still awaiting artisan payout.
+    pending_releases = (
+        EscrowPayment.objects.filter(
+            status=EscrowPayment.Status.RELEASE_PENDING,
+        )
+        .exclude(
+            pk__in=current_payment_ids,
+        )
+        .annotate(
+            provider_encumbered=Exists(provider_encumbered),
+        )
+    )
+
+    # Do not count funds already encumbered by acknowledged transfers.
+    outstanding_releases = pending_releases.filter(
+        provider_encumbered=False,
+    )
+
+    release_pending_kobo = (
+        outstanding_releases.aggregate(
+            total=Sum("artisan_payout_kobo"),
+        )["total"] or 0
+    )
+
+    already_encumbered_count = pending_releases.filter(
+        provider_encumbered=True,
+    ).count()
+
+    full_protection_count = full_protection.count()
+    outstanding_release_count = outstanding_releases.count()
+
+    total_reserved_kobo = (
+        full_gross_kobo + release_pending_kobo
+    )
+
+    return {
+        "total_kobo": total_reserved_kobo,
+        "held_disputed_refund_kobo": full_gross_kobo,
+        "release_pending_kobo": release_pending_kobo,
+        "full_protection_count": full_protection_count,
+        "outstanding_release_count": outstanding_release_count,
+        "already_encumbered_count": already_encumbered_count,
+    }
+
+
+
 @transaction.atomic
-def _authorize(batch_snapshot, token, destination, digest, fee, available, quote, quoted_at):
+def _authorize(
+    batch_snapshot,
+    token,
+    destination,
+    digest,
+    fee,
+    available,
+    quote,
+    quoted_at,
+):
     gate = locked_wallet()
-    if gate.lease_token != token or gate.leased_until <= timezone.now():
+
+    if (
+        gate.lease_token != token
+        or not gate.leased_until
+        or gate.leased_until <= timezone.now()
+    ):
         return None
-    batch = PayoutBatch.objects.select_for_update().get(pk=batch_snapshot.pk)
+
+    batch = PayoutBatch.objects.select_for_update().get(
+        pk=batch_snapshot.pk,
+    )
+
     if batch.status != B.READY:
         return None
+
     rows = _allocations(batch)
-    account, reason = _lock_sources(rows, after_payment_locks=lambda: artisan_destination(_artisan_locked(batch.artisan_id), lock=True))
+
+    account, reason = _lock_sources(
+        rows,
+        after_payment_locks=lambda: artisan_destination(
+            _artisan_locked(batch.artisan_id),
+            lock=True,
+        ),
+    )
+
     rows = _allocations(batch)
-    release_ids = [a.release_id for a in rows]
+
+    release_ids = [
+        allocation.release_id for allocation in rows
+    ]
+
     try:
         assert_batch_consistent(batch, rows)
+
         for row in rows:
-            assert_payment_ledger_consistent(row.release.payment)
+            assert_payment_ledger_consistent(
+                row.release.payment,
+            )
+
     except ValueError:
         reason = "ledger_or_allocation_inconsistent"
+
+    # Revalidate the exact beneficiary after acquiring the locks.
     if not reason and (
-        account.pk != destination.pk or account.updated_at != destination.updated_at
-        or account.provider_beneficiary_id != batch.beneficiary_id or account.bank_code != batch.bank_code
-        or account.account_number_last4 != batch.account_last4 or account.account_identity_digest != batch.account_identity_digest
+        account is None
+        or account.pk != destination.pk
+        or account.updated_at != destination.updated_at
+        or account.provider_beneficiary_id != batch.beneficiary_id
+        or account.bank_code != batch.bank_code
+        or account.account_number_last4 != batch.account_last4
+        or account.account_identity_digest != batch.account_identity_digest
+        or account.account_identity_digest != digest
     ):
         reason = "beneficiary_changed"
-    if not reason and eligible_sources(EscrowRelease.objects.filter(pk__in=release_ids), unallocated=False).count() != len(rows):
-        reason = "source_no_longer_eligible"
-    if not reason and (not settings.ARTISAN_PAYOUTS_ENABLED or batch.amount_kobo < provider_minimum_kobo()):
+
+    # Confirm that every allocation remains independently eligible.
+    if not reason:
+        valid_sources = eligible_sources(
+            EscrowRelease.objects.filter(
+                pk__in=release_ids,
+            ),
+            unallocated=False,
+        ).count()
+
+        if valid_sources != len(rows):
+            reason = "source_no_longer_eligible"
+
+    # Recheck payout settings and provider minimum.
+    if not reason and (
+        not settings.ARTISAN_PAYOUTS_ENABLED
+        or batch.amount_kobo < provider_minimum_kobo()
+    ):
         reason = "payout_paused_or_below_provider_minimum"
-    if not reason and timezone.now() - quoted_at > timedelta(seconds=35):
+
+    # Do not authorize against a stale provider balance.
+    if not reason and (
+        timezone.now() - quoted_at > timedelta(seconds=35)
+    ):
         reason = "stale_wallet_balance"
-    # Protect all unrelated escrow, including unpaid/processing liabilities and
-    # held incomplete bookings. A shared wallet balance alone is not authority.
-    reserve = EscrowPayment.objects.filter(status__in=PROTECTED).exclude(
-        pk__in=[a.release.payment_id for a in rows],
-    ).aggregate(kobo=Sum("total_amount_kobo"))["kobo"] or 0
-    if not reason and available < reserve + batch.amount_kobo + fee:
+
+    # Calculate outstanding liabilities without double-counting
+    # acknowledged provider transfers.
+    reserve = _protected_wallet_reserve(rows)
+
+    required_kobo = (
+        reserve["total_kobo"]
+        + batch.amount_kobo
+        + fee
+    )
+
+    # The available Flutterwave NGN balance must cover:
+    # 1. Unrelated protected escrow obligations.
+    # 2. This individual booking's artisan payout.
+    # 3. The provider transfer fee.
+    if not reason and available < required_kobo:
         reason = "insufficient_unencumbered_wallet_balance"
+
     if reason:
-        _backoff_ready(batch, rows, reason, response={"quote": quote, "protected_kobo": reserve})
+        _backoff_ready(
+            batch,
+            rows,
+            reason,
+            response={
+                "quote": quote,
+                "wallet_available_kobo": available,
+                "required_kobo": required_kobo,
+                "protected_reserve": reserve,
+                "payout_amount_kobo": batch.amount_kobo,
+                "transfer_fee_kobo": fee,
+                "shortfall_kobo": max(
+                    0,
+                    required_kobo - available,
+                ),
+            },
+        )
+
         return None
+
+    # All checks passed. Authorize exactly one booking's transfer.
     now = timezone.now()
+
     batch.status = B.SUBMITTING
     batch.submitted_at = now
     batch.quoted_fee_kobo = fee
     batch.account_identity_digest = digest
-    batch.provider_response = {**batch.provider_response, "fee_quote": quote}
-    batch.failure_code = batch.failure_reason = ""
-    batch.next_action_at = now + timedelta(seconds=RECONCILE_LEASE_SECONDS)
-    batch.save(update_fields=["status", "submitted_at", "quoted_fee_kobo", "account_identity_digest", "provider_response", "failure_code", "failure_reason", "next_action_at"])
-    _event(batch, rows, "PAYOUT_SUBMISSION_STARTED", "submission-started", quoted_fee_kobo=fee, protected_other_escrow_kobo=reserve,
-           available_wallet_kobo=available, beneficiary_id=batch.beneficiary_id)
+
+    batch.provider_response = {
+        **batch.provider_response,
+        "fee_quote": quote,
+    }
+
+    batch.failure_code = ""
+    batch.failure_reason = ""
+
+    batch.next_action_at = (
+        now + timedelta(seconds=RECONCILE_LEASE_SECONDS)
+    )
+
+    batch.save(
+        update_fields=[
+            "status",
+            "submitted_at",
+            "quoted_fee_kobo",
+            "account_identity_digest",
+            "provider_response",
+            "failure_code",
+            "failure_reason",
+            "next_action_at",
+        ]
+    )
+
+    _event(
+        batch,
+        rows,
+        "PAYOUT_SUBMISSION_STARTED",
+        "submission-started",
+        quoted_fee_kobo=fee,
+        protected_other_escrow_kobo=reserve["total_kobo"],
+        wallet_available_kobo=available,
+        wallet_required_kobo=required_kobo,
+        reserve_breakdown=reserve,
+        beneficiary_id=batch.beneficiary_id,
+    )
+
     return batch
+
 
 
 @transaction.atomic

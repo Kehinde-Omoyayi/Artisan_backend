@@ -782,60 +782,92 @@ class BookingCompleteView(APIView):
         return Response(BookingSerializer(booking).data)
 
 
+
 class BookingCustomerCompleteView(APIView):
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Bookings"],
         summary="Confirm booking completion",
-        description="Allows the customer to confirm a completion request. Successful confirmation moves the payment into the payout release process.",
+        description=(
+            "The customer confirms service completion. Each qualifying "
+            "escrow payment is independently moved to payout processing. "
+            "Artisan review is not required before payout initiation."
+        ),
         request=None,
         responses={
             200: BookingSerializer,
             403: OpenApiResponse(
                 description="Only the customer can confirm completion."
             ),
-            404: OpenApiResponse(description="Booking not found."),
+            404: OpenApiResponse(
+                description="Booking not found."
+            ),
             409: OpenApiResponse(
                 description="Booking is not awaiting customer confirmation."
             ),
         },
     )
-    @idempotent_action("booking.confirm_completion", resource_type="Booking")
+    @idempotent_action(
+        "booking.confirm_completion",
+        resource_type="Booking",
+    )
     def post(self, request, pk):
         with transaction.atomic():
             booking = get_locked_booking(request, pk)
 
             if booking.customer.user_id != request.user.id:
-                raise PermissionDenied("Only the customer can confirm completion.")
+                raise PermissionDenied(
+                    "Only the customer can confirm completion."
+                )
 
             if booking.status != "COMPLETION_REQUESTED":
-                raise BookingConflict("Booking is not awaiting customer confirmation.")
+                raise BookingConflict(
+                    "Booking is not awaiting customer confirmation."
+                )
 
             if not booking.artisan_completed_at:
-                raise BookingConflict("Artisan completion has not been submitted.")
+                raise BookingConflict(
+                    "Artisan completion has not been submitted."
+                )
 
             base_payment = (
-                EscrowPayment.objects.select_for_update(of=("self",))
-                .filter(booking=booking, addon_order__isnull=True)
+                EscrowPayment.objects.select_for_update(
+                    of=("self",)
+                )
+                .filter(
+                    booking=booking,
+                    addon_order__isnull=True,
+                )
                 .first()
             )
-            if base_payment is None or base_payment.status != EscrowPayment.Status.HELD:
-                raise BookingConflict("Original booking payment is not currently held.")
 
-            all_addons_funded, addon_payments, _unpaid_orders = approved_addon_funding(
-                booking, lock=True
+            if (
+                base_payment is None
+                or base_payment.status != EscrowPayment.Status.HELD
+            ):
+                raise BookingConflict(
+                    "Original booking payment is not currently held."
+                )
+
+            all_addons_funded, addon_payments, _unpaid_orders = (
+                approved_addon_funding(
+                    booking,
+                    lock=True,
+                )
             )
+
             if not all_addons_funded:
                 raise BookingConflict(
-                    "Every approved add-on order must be paid and confirmed in escrow before completion."
+                    "Every approved add-on order must be paid "
+                    "and confirmed in escrow before completion."
                 )
 
             now = timezone.now()
+
             booking.customer_completed_at = now
-            # Service completion is confirmed here, but finalization and escrow
-            # release wait until the mandatory artisan review is saved.
             booking.status = Booking.Status.COMPLETED
+
             booking.save(
                 update_fields=[
                     "customer_completed_at",
@@ -843,16 +875,45 @@ class BookingCustomerCompleteView(APIView):
                     "updated_at",
                 ]
             )
-            from services.models import ServiceRequest
 
-            linked_request = ServiceRequest.objects.select_for_update().get(
-                pk=booking.request_id
+            linked_request = (
+                ServiceRequest.objects.select_for_update().get(
+                    pk=booking.request_id
+                )
             )
+
             if linked_request.status != ServiceRequest.Status.COMPLETED:
                 linked_request.status = ServiceRequest.Status.COMPLETED
-                linked_request.save(update_fields=["status", "updated_at"])
+                linked_request.save(
+                    update_fields=["status", "updated_at"]
+                )
 
-            payments_to_release = [base_payment, *addon_payments]
+            payments_to_release = [
+                base_payment,
+                *addon_payments,
+            ]
+
+            payout_release_records = []
+
+            for payment in payments_to_release:
+                release = mark_payment_release_pending(
+                    payment.pk
+                )
+
+                payout_release_records.append(
+                    (payment.pk, release.pk)
+                )
+
+                payment_id = str(payment.pk)
+
+                # Queue only after the entire database transaction commits.
+                transaction.on_commit(
+                    lambda pid=payment_id: (
+                        release_artisan_payout.delay(pid)
+                    ),
+                    robust=True,
+                )
+
             BookingStatusHistory.objects.create(
                 booking=booking,
                 status="COMPLETED",
@@ -862,12 +923,44 @@ class BookingCustomerCompleteView(APIView):
             )
 
             notify_customer_completed(booking)
-            record_booking_event(booking=booking, event_code="COMPLETION_ACCEPTED")
+
+            record_booking_event(
+                booking=booking,
+                event_code="COMPLETION_ACCEPTED",
+            )
+
         from payments.earnings import payment_payout_states
 
-        states = payment_payout_states(booking.artisan, [p.pk for p in payments_to_release])
-        data = BookingSerializer(booking, context={"request": request}).data
-        data["payout_states"] = [{"payment_id": str(p.pk), **states.get(p.pk, {"status": "AWAITING_ARTISAN_REVIEW"})} for p in payments_to_release]
+        states = payment_payout_states(
+            booking.artisan,
+            [payment.pk for payment in payments_to_release],
+        )
+
+        data = BookingSerializer(
+            booking,
+            context={"request": request},
+        ).data
+
+        data["payout_states"] = [
+            {
+                "payment_id": str(payment.pk),
+                **states.get(
+                    payment.pk,
+                    {"status": "PAYOUT_QUEUED"},
+                ),
+            }
+            for payment in payments_to_release
+        ]
+
+        data["payout_initiated"] = True
+        data["payout_release_records"] = [
+            {
+                "payment_id": str(payment_id),
+                "release_id": str(release_id),
+            }
+            for payment_id, release_id in payout_release_records
+        ]
+
         return Response(data)
 
 

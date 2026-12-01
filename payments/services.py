@@ -1310,41 +1310,117 @@ def verify_and_hold_payment(payment_id, provider_transaction_id=None):
             transaction.on_commit(lambda payment=payment, payment_event=payment_event: record_booking_event(booking=payment.booking, event_code=payment_event, event_key=f"payment:{payment.id}:{payment_event.lower()}", metadata={"payment_id": str(payment.id)}))
     return payment
 
-def mark_payment_release_pending(payment_id):
-    payment_snapshot = EscrowPayment.objects.only("booking_id", "addon_order_id").get(pk=payment_id)
-    with transaction.atomic():
-        booking = Booking.objects.select_for_update(of=("self",)).get(pk=payment_snapshot.booking_id)
-        if payment_snapshot.addon_order_id:
-            from booking.models import BookingAdditionalOrder
-            BookingAdditionalOrder.objects.select_for_update(of=("self",)).get(pk=payment_snapshot.addon_order_id)
-        payment = EscrowPayment.objects.select_for_update(of=("self",)).select_related("booking", "addon_order").get(pk=payment_id)
-        booking = payment.booking
 
-        if payment.status in {EscrowPayment.Status.RELEASED, EscrowPayment.Status.RELEASE_PENDING}:
-            return payment.release
+
+def mark_payment_release_pending(payment_id):
+    """Establish an independent payout obligation after customer completion."""
+
+    snapshot = EscrowPayment.objects.only(
+        "booking_id",
+        "addon_order_id",
+    ).get(pk=payment_id)
+
+    with transaction.atomic():
+        booking = Booking.objects.select_for_update(
+            of=("self",)
+        ).get(pk=snapshot.booking_id)
+
+        if snapshot.addon_order_id:
+            from booking.models import BookingAdditionalOrder
+
+            BookingAdditionalOrder.objects.select_for_update(
+                of=("self",)
+            ).get(pk=snapshot.addon_order_id)
+
+        payment = (
+            EscrowPayment.objects.select_for_update(
+                of=("self",)
+            )
+            .select_related("booking", "addon_order")
+            .get(pk=payment_id)
+        )
+
+        if payment.status == EscrowPayment.Status.RELEASED:
+            release = EscrowRelease.objects.filter(
+                payment=payment
+            ).first()
+
+            if not release:
+                raise ValueError(
+                    "Released payment has no escrow release record."
+                )
+
+            return release
+
+        if payment.status == EscrowPayment.Status.RELEASE_PENDING:
+            release, _ = EscrowRelease.objects.get_or_create(
+                payment=payment,
+                defaults={
+                    "reference": (
+                        f"RELEASE-{booking.id}"
+                        if payment.addon_order_id is None
+                        else f"RELEASE-ADDON-{payment.addon_order_id}"
+                    ),
+                    "amount_kobo": payment.artisan_payout_kobo,
+                    "status": EscrowRelease.Status.PENDING,
+                },
+            )
+            return release
+
         if payment.status != EscrowPayment.Status.HELD:
-            raise ValueError("Payment must be held before payout release.")
+            raise ValueError(
+                "Payment must be held before payout release."
+            )
+
         if booking.status != Booking.Status.COMPLETED:
-            raise ValueError("Booking must be completed before payout release.")
-        from reviews.models import Review
-        if not Review.objects.filter(booking_id=booking.pk).exists():
-            raise ValueError("The mandatory artisan review must be submitted before escrow release.")
-        if not booking.artisan_completed_at or not booking.customer_completed_at:
-            raise ValueError("Both customer and artisan must complete the booking.")
+            raise ValueError(
+                "Booking must be completed before payout release."
+            )
+
+        if (
+            not booking.artisan_completed_at
+            or not booking.customer_completed_at
+        ):
+            raise ValueError(
+                "Both customer and artisan must confirm completion."
+            )
 
         if not booking.payout_eligible_at:
             booking.payout_eligible_at = timezone.now()
-            booking.save(update_fields=["payout_eligible_at", "updated_at"])
+            booking.save(
+                update_fields=[
+                    "payout_eligible_at",
+                    "updated_at",
+                ]
+            )
 
         old_status = payment.status
         payment.status = EscrowPayment.Status.RELEASE_PENDING
         payment.release_requested_at = timezone.now()
-        payment.save(update_fields=["status", "release_requested_at", "updated_at"])
-        record_payment_ledger(payment=payment, event_type="RELEASE_PENDING", event_key=f"payment:{payment.id}:release-pending", status_before=old_status, status_after=payment.status, amount_kobo=payment.artisan_payout_kobo)
 
-        # Preserve the established base-payment reference; each independent add-on needs its own unique
-        # provider payout reference so separate payment releases cannot collide.
-        release_reference = f"RELEASE-{booking.id}" if payment.addon_order_id is None else f"RELEASE-ADDON-{payment.addon_order_id}"
+        payment.save(
+            update_fields=[
+                "status",
+                "release_requested_at",
+                "updated_at",
+            ]
+        )
+
+        record_payment_ledger(
+            payment=payment,
+            event_type="RELEASE_PENDING",
+            event_key=f"payment:{payment.id}:release-pending",
+            status_before=old_status,
+            status_after=payment.status,
+            amount_kobo=payment.artisan_payout_kobo,
+        )
+
+        release_reference = (
+            f"RELEASE-{booking.id}"
+            if payment.addon_order_id is None
+            else f"RELEASE-ADDON-{payment.addon_order_id}"
+        )
+
         release, _ = EscrowRelease.objects.get_or_create(
             payment=payment,
             defaults={
@@ -1353,12 +1429,23 @@ def mark_payment_release_pending(payment_id):
                 "status": EscrowRelease.Status.PENDING,
             },
         )
-        from .payout_eligibility import artisan_destination, documented_sources, eligible_sources, establish_earning, record_eligibility
 
-        release.payment = payment
-        if documented_sources(EscrowRelease.objects.filter(pk=release.pk)).exists():
+        from .payout_eligibility import (
+            artisan_destination,
+            documented_sources,
+            eligible_sources,
+            establish_earning,
+            record_eligibility,
+        )
+
+        sources = EscrowRelease.objects.filter(pk=release.pk)
+
+        if documented_sources(sources).exists():
             establish_earning(release)
+
             account, _ = artisan_destination(payment.artisan)
-            if account and eligible_sources(EscrowRelease.objects.filter(pk=release.pk)).exists():
+
+            if account and eligible_sources(sources).exists():
                 record_eligibility(release)
+
         return release

@@ -12,28 +12,81 @@ B = PayoutBatch.Status
 R = EscrowRelease.Status
 
 
+
 def earning_rows(artisan):
-    releases = EscrowRelease.objects.filter(payment__artisan=artisan)
-    account, _ = artisan_destination(artisan)
-    available = eligible_sources(releases.filter(pk=OuterRef("pk"))) if account else releases.none()
-    states = {
-        B.READY: "ALLOCATED", B.SUBMITTING: "SUBMITTING", B.SUBMITTED: "SUBMITTED",
-        B.PROCESSING: "PROCESSING", B.UNKNOWN: "UNKNOWN", B.FAILED: "FAILED",
-    }
-    return releases.annotate(reservation=FilteredRelation(
-        "payout_allocations", condition=Q(payout_allocations__retired_at__isnull=True),
-    )).annotate(
-        batch_reference=F("reservation__batch__reference"),
-        earning_state=Case(
-            When(status=R.SUCCESSFUL, then=Value("PAID")),
-            *(When(reservation__batch__status=state, then=Value(label)) for state, label in states.items()),
-            When(payment__status=EscrowPayment.Status.REFUNDED, then=Value("REFUNDED")),
-            When(Exists(available), then=Value("ACCUMULATING")),
-            When(status=R.SUBMITTED, then=Value("UNKNOWN")),
-            When(status=R.FAILED, legacy_recovered_at__isnull=True, then=Value("FAILED")),
-            default=Value("ON_HOLD"), output_field=CharField(),
-        ),
+    """Return independent booking earnings and their payout states."""
+
+    releases = EscrowRelease.objects.filter(
+        payment__artisan=artisan,
     )
+
+    account, _ = artisan_destination(artisan)
+
+    eligible = (
+        eligible_sources(
+            releases.filter(pk=OuterRef("pk"))
+        )
+        if account
+        else releases.none()
+    )
+
+    states = {
+        B.READY: "QUEUED",
+        B.SUBMITTING: "SUBMITTING",
+        B.SUBMITTED: "SUBMITTED",
+        B.PROCESSING: "PROCESSING",
+        B.UNKNOWN: "UNKNOWN",
+        B.FAILED: "FAILED",
+    }
+
+    return (
+        releases.annotate(
+            reservation=FilteredRelation(
+                "payout_allocations",
+                condition=Q(
+                    payout_allocations__retired_at__isnull=True,
+                ),
+            )
+        )
+        .annotate(
+            batch_reference=F(
+                "reservation__batch__reference"
+            ),
+            earning_state=Case(
+                When(
+                    status=R.SUCCESSFUL,
+                    then=Value("PAID"),
+                ),
+                *(
+                    When(
+                        reservation__batch__status=state,
+                        then=Value(label),
+                    )
+                    for state, label in states.items()
+                ),
+                When(
+                    payment__status=EscrowPayment.Status.REFUNDED,
+                    then=Value("REFUNDED"),
+                ),
+                When(
+                    Exists(eligible),
+                    then=Value("ELIGIBLE"),
+                ),
+                When(
+                    status=R.SUBMITTED,
+                    then=Value("UNKNOWN"),
+                ),
+                When(
+                    status=R.FAILED,
+                    legacy_recovered_at__isnull=True,
+                    then=Value("FAILED"),
+                ),
+                default=Value("ON_HOLD"),
+                output_field=CharField(),
+            ),
+        )
+    )
+
 
 
 def payment_payout_states(artisan, payment_ids, *, include_details=False):
