@@ -804,6 +804,105 @@ def start_conversation(*, user, artisan_id, service_id=None):
     return conversation, created
 
 
+def start_new_service_conversation(*, user, source_conversation_id):
+    if not hasattr(user, "customer_profile"):
+        raise PermissionDenied("Only a customer can start a new service.")
+
+    with transaction.atomic():
+        from django.contrib.auth import get_user_model
+
+        get_user_model().objects.select_for_update().get(pk=user.pk)
+
+        source = (
+            Conversation.objects.select_for_update(of=("self",))
+            .select_related("artisan__user", "customer", "service_request")
+            .filter(pk=source_conversation_id)
+            .first()
+        )
+
+        if not source:
+            raise NotFound("The previous conversation could not be found.")
+
+        if source.customer_id != user.pk:
+            raise PermissionDenied(
+                "You cannot restart another customer's service."
+            )
+
+        if source.conversation_type != Conversation.ConversationType.SERVICE:
+            raise ValidationError(
+                "Only service conversations can be restarted."
+            )
+
+        if (
+            not source.service_request_id
+            or source.service_request.status != "CLOSED"
+        ):
+            raise ValidationError(
+                "Only a closed service request can be restarted."
+            )
+
+        if not source.artisan_id:
+            raise ValidationError(
+                "The original artisan could not be identified."
+            )
+
+        artisan = get_artisan_or_403(
+            user=user,
+            artisan_id=source.artisan_id,
+        )
+
+        # Resume an existing fresh draft instead of creating duplicates
+        # when the customer submits the same start action repeatedly.
+        existing = (
+            Conversation.objects.select_for_update(of=("self",))
+            .select_related("service_request")
+            .filter(
+                customer=user,
+                artisan=artisan,
+                conversation_type=Conversation.ConversationType.SERVICE,
+                service_request__status="DRAFT",
+            )
+            .order_by("-updated_at")
+            .first()
+        )
+
+        if existing:
+            existing.participants.set([user, artisan.user])
+            ensure_conversation_greeting(conversation=existing)
+            return existing, False
+
+        # Conversation.save() automatically creates a new DRAFT
+        # ServiceRequest because this is a new SERVICE conversation.
+        conversation = Conversation.objects.create(
+            customer=user,
+            artisan=artisan,
+            conversation_type=Conversation.ConversationType.SERVICE,
+        )
+
+        conversation.participants.set([user, artisan.user])
+
+        # Start with the artisan's default service classification.
+        # Do not copy the previous description, location, messages,
+        # attachments, offers or transaction information.
+        service = default_service_for_artisan(artisan)
+
+        if service:
+            conversation.draft = {
+                "service_id": str(service.id),
+                "category_id": service.category_id,
+            }
+            conversation.save(update_fields=["draft", "updated_at"])
+
+        record_conversation_event(
+            conversation=conversation,
+            event_code="CONVERSATION_STARTED",
+            event_key=f"conversation:{conversation.id}:started",
+        )
+
+        ensure_conversation_greeting(conversation=conversation)
+
+    return conversation, True
+    
 # Historical name kept so any existing caller/import keeps working.
 insert_request_greeting = ensure_conversation_greeting
 

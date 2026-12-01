@@ -29,7 +29,8 @@ class ConversationStartSerializer(serializers.Serializer):
     category_id = serializers.CharField(required=False)
     request_id = serializers.IntegerField(required=False, min_value=1)
     service_id = serializers.IntegerField(required=False, allow_null=True)
-
+    new_service_from_conversation = serializers.UUIDField(required=False)
+    
 
 class ConversationCreateSerializer(serializers.Serializer):
     initial_message = serializers.CharField(

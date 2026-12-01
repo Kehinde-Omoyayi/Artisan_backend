@@ -61,17 +61,25 @@ def checkout_link_state(payment):
 
 
 def checkout_link_is_current(payment, *, now=None):
-    """A link is reusable only while it is live and was minted for today's methods."""
-    if not payment.provider_transaction_id:
-        return False
+    """
+    A hosted checkout can be valid without a provider transaction ID.
+
+    Flutterwave may return data.link without data.id during initialization.
+    The transaction ID can arrive later through verification or the webhook.
+    """
     state = checkout_link_state(payment)
+
     if not state["link"] or state["minted_at"] is None:
         return False
+
     if state["methods"] != PAYMENT_OPTIONS:
         return False
-    now = now or timezone.now()
-    return (now - state["minted_at"]).total_seconds() < checkout_link_ttl_seconds()
 
+    now = now or timezone.now()
+    age = (now - state["minted_at"]).total_seconds()
+
+    return 0 <= age < checkout_link_ttl_seconds()
+    
 
 def rotate_checkout_reference(payment, *, reason):
     """Retire the provider reference so the next attempt mints a fresh link.

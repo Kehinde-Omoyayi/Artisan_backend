@@ -59,7 +59,7 @@ from drf_spectacular.utils import OpenApiParameter
 
 from .flutterwave import FlutterwaveClient, FlutterwaveError, FlutterwaveUnknownError
 from .models import ArtisanPayoutAccount, EscrowPayment, EscrowRelease, PaymentWebhookEvent, PayoutBatch
-from .services import COMMITTED_PAYMENT_STATUSES, record_payment_ledger
+from .services import COMMITTED_PAYMENT_STATUSES, record_payment_ledger, bank_transfer_is_current, checkout_link_is_current
 from .payout_accounts import (
     get_supported_bank,
     get_supported_nigerian_banks,
@@ -150,6 +150,15 @@ class InitializeAdditionalOrderPaymentView(APIView):
                 transaction.set_rollback(True)
                 return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+            checkout_ready = checkout_link_is_current(payment)
+            transfer_ready = bank_transfer_is_current(payment)
+
+            should_initialize = (
+                payment.status == EscrowPayment.Status.PAYMENT_PENDING
+                and not checkout_ready
+                and not transfer_ready
+            )
+
             data = {
                 "payment_id": str(payment.id),
                 "additional_order_id": str(order.id),
@@ -160,19 +169,47 @@ class InitializeAdditionalOrderPaymentView(APIView):
                 "total_amount": payment.total_amount_kobo / 100,
                 "currency": "NGN",
                 "status": payment.status,
-                "initialization_pending": payment.status == EscrowPayment.Status.PAYMENT_PENDING,
+                "initialization_pending": should_initialize,
+                "checkout_ready": checkout_ready,
+                "bank_transfer_ready": transfer_ready,
             }
-            response_status = status.HTTP_202_ACCEPTED if payment.status == EscrowPayment.Status.PAYMENT_PENDING else status.HTTP_200_OK
-            finish(record, status_code=response_status, body=data, resource_type="Payment", resource_id=str(payment.id))
-            audit_request_action(
-                request=request,
-                action="ADDITIONAL_ORDER_PAYMENT_INITIALIZATION_QUEUED",
+
+            response_status = (
+                status.HTTP_202_ACCEPTED
+                if should_initialize
+                else status.HTTP_200_OK
+            )
+
+            finish(
+                record,
+                status_code=response_status,
+                body=data,
                 resource_type="Payment",
                 resource_id=str(payment.id),
-                metadata={"booking_id": str(order.booking_id), "additional_order_id": str(order.id)},
             )
-            if payment.status == EscrowPayment.Status.PAYMENT_PENDING:
-                transaction.on_commit(lambda payment_id=str(payment.id): initialize_prepared_payment.delay(payment_id))
+
+            audit_request_action(
+                request=request,
+                action=(
+                    "ADDITIONAL_ORDER_PAYMENT_INITIALIZATION_QUEUED"
+                    if should_initialize
+                    else "ADDITIONAL_ORDER_PAYMENT_REUSED"
+                ),
+                resource_type="Payment",
+                resource_id=str(payment.id),
+                metadata={
+                    "booking_id": str(order.booking_id),
+                    "additional_order_id": str(order.id),
+                    "checkout_ready": checkout_ready,
+                    "bank_transfer_ready": transfer_ready,
+                },
+            )
+
+            if should_initialize:
+                transaction.on_commit(
+                    lambda payment_id=str(payment.id):
+                    initialize_prepared_payment.delay(payment_id)
+                )
         return Response(data, status=response_status)
 
 

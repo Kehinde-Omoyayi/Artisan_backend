@@ -9,6 +9,43 @@ from core.pricing import MIN_INDIVIDUAL_PRICE, MIN_INDIVIDUAL_PRICE_MESSAGE
 from .models import BookingAdditionalOffer, BookingAdditionalOrder
 
 
+def get_can_pay(self, obj) -> bool:
+    request = self.context.get("request")
+
+    if not request or obj.status != BookingAdditionalOrder.Status.APPROVED:
+        return False
+
+    if not obj.accepted_offer_id:
+        return False
+
+    if obj.booking.status != "IN_PROGRESS":
+        return False
+
+    if obj.booking.customer.user_id != request.user.id:
+        return False
+
+    try:
+        payment = obj.payment
+    except ObjectDoesNotExist:
+        return True
+
+    if payment.status == "FAILED":
+        return True
+
+    if payment.status != "PAYMENT_PENDING":
+        return False
+
+    from payments.services import (
+        bank_transfer_is_current,
+        checkout_link_is_current,
+    )
+
+    return (
+        not checkout_link_is_current(payment)
+        and not bank_transfer_is_current(payment)
+    )
+
+    
 class AdditionalOrderOfferSerializer(serializers.ModelSerializer):
     created_by_id = serializers.IntegerField(read_only=True)
     accepted_by_id = serializers.IntegerField(read_only=True, allow_null=True)

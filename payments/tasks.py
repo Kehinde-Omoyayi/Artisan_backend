@@ -395,13 +395,21 @@ def initialize_prepared_payment(self, payment_id):
             return {"status": "not_found"}
         if payment.status != EscrowPayment.Status.PAYMENT_PENDING:
             return {"status": "not_pending"}
-        if payment.provider_transaction_id:
-            from .services import checkout_link_is_current, rotate_checkout_reference
+        
+        from .services import checkout_link_is_current, rotate_checkout_reference
+        
+        if checkout_link_is_current(payment):
+            return {
+                "status": "already_initialized",
+                "payment_id": str(payment.id),
+            }
 
-            if checkout_link_is_current(payment):
-                return {"status": "already_initialized"}
+        if payment.provider_transaction_id:
             with transaction.atomic():
-                payment = rotate_checkout_reference(payment, reason="stale_checkout_link")
+                payment = rotate_checkout_reference(
+                    payment,
+                    reason="stale_checkout_link",
+                )
         try:
             payment, result = _initialize_prepared_payment_external(payment)
         except FlutterwaveUnknownError:

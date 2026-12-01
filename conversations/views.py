@@ -259,18 +259,95 @@ class ConversationStartView(APIView):
         serializer = ConversationStartSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+
+        # Start an independent service from an existing closed conversation.
+        if data.get("new_service_from_conversation"):
+            key, error = _require_key(request)
+            if error:
+                return error
+
+            source_id = data["new_service_from_conversation"]
+
+            from .services import start_new_service_conversation
+
+            with transaction.atomic():
+                record, first_call, cached = begin(
+                    actor=request.user,
+                    operation="conversation.start_new_service",
+                    key=key,
+                    payload={
+                        "source_conversation_id": str(source_id),
+                    },
+                    resource_type="Conversation",
+                    resource_id=str(source_id),
+                )
+
+                if not first_call:
+                    return Response(cached[1], status=cached[0])
+
+                conversation, created = start_new_service_conversation(
+                    user=request.user,
+                    source_conversation_id=source_id,
+                )
+
+                hydrate_conversation(
+                    conversation,
+                    user=request.user,
+                    unread_count=True,
+                )
+
+                response_data = ConversationDetailSerializer(
+                    conversation,
+                    context={"request": request},
+                ).data
+
+                response_status = (
+                    status.HTTP_201_CREATED
+                    if created
+                    else status.HTTP_200_OK
+                )
+
+                finish(
+                    record,
+                    status_code=response_status,
+                    body=response_data,
+                    resource_type="Conversation",
+                    resource_id=str(conversation.id),
+                )
+
+                audit_request_action(
+                    request=request,
+                    action=(
+                        "CONVERSATION_STARTED"
+                        if created
+                        else "CONVERSATION_RESUMED"
+                    ),
+                    resource_type="Conversation",
+                    resource_id=str(conversation.id),
+                    metadata={
+                        "artisan_id": str(conversation.artisan_id),
+                        "source_conversation_id": str(source_id),
+                    },
+                )
+
+            return Response(response_data, status=response_status)
+
+        # Existing request-room behaviour remains unchanged.
         if data.get("request_id"):
             from .services import claim_request_room
 
             conversation, created = claim_request_room(
-                user=request.user, request_id=data["request_id"]
+                user=request.user,
+                request_id=data["request_id"],
             )
+
         elif data.get("artisan_id"):
             conversation, created = start_conversation(
                 user=request.user,
                 artisan_id=data["artisan_id"],
                 service_id=data.get("service_id"),
             )
+
         else:
             from .services import start_category_request
 
@@ -279,19 +356,35 @@ class ConversationStartView(APIView):
                 category_id=data.get("category_id"),
                 service_id=data.get("service_id"),
             )
-        hydrate_conversation(conversation, user=request.user, unread_count=True)
+
+        hydrate_conversation(
+            conversation,
+            user=request.user,
+            unread_count=True,
+        )
+
         audit_request_action(
             request=request,
-            action="CONVERSATION_STARTED" if created else "CONVERSATION_RESUMED",
+            action=(
+                "CONVERSATION_STARTED"
+                if created
+                else "CONVERSATION_RESUMED"
+            ),
             resource_type="Conversation",
             resource_id=str(conversation.id),
             metadata={"artisan_id": str(conversation.artisan_id)},
         )
+
         return Response(
             ConversationDetailSerializer(
-                conversation, context={"request": request}
+                conversation,
+                context={"request": request},
             ).data,
-            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+            status=(
+                status.HTTP_201_CREATED
+                if created
+                else status.HTTP_200_OK
+            ),
         )
 
 
