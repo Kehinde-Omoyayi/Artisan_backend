@@ -656,6 +656,15 @@ CELERY_TASK_ROUTES = {
     "conversations.tasks.purge_finalized_conversation_images": {"queue": "maintenance"},
     "core.tasks.replay_dead_letter_outbox": {"queue": "maintenance"},
 }
+CELERY_BEAT_SCHEDULE = {
+    "scan-individual-artisan-payouts": {
+        "task": "payments.tasks.scan_artisan_payouts",
+        "schedule": 30.0,
+        "kwargs": {
+            "limit": 25,
+        },
+    },
+}
 
 
 NOTIFICATION_REDIS_URL = config("NOTIFICATION_REDIS_URL", default=REDIS_URL)

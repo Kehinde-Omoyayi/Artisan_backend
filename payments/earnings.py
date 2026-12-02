@@ -1,5 +1,6 @@
 """Public read model: original earnings and outgoing transfers are different things."""
 from decimal import Decimal
+from booking.models import Booking
 
 from django.db.models import Case, CharField, Count, DateTimeField, Exists, F, FilteredRelation, OuterRef, Q, Sum, Value, When
 from django.db.models.functions import Cast
@@ -139,69 +140,151 @@ def _transfer_history(batches, legacy, offset, limit):
 
 
 def individual_booking_rows(artisan, *, offset=0, limit=10):
-    """Authoritative per-booking read model; never combines separate earnings."""
+    """Return independent booking and add-on payment settlements."""
     from reviews.models import Review
-    payments = EscrowPayment.objects.filter(
-        artisan=artisan, addon_order__isnull=True,
-    ).select_related("booking", "booking__request", "booking__request__category").order_by("-booking__created_at", "-pk")
+    from booking.models import BookingAdditionalOrder
+
+    payments = (
+        EscrowPayment.objects.filter(artisan=artisan)
+        .select_related(
+            "booking",
+            "booking__request",
+            "booking__request__category",
+            "addon_order",
+        )
+        .order_by("-created_at", "-pk")
+    )
+
     records = list(payments[offset:offset + limit + 1])
     result = []
+
     labels = {
-        B.READY: "PAYOUT_QUEUED", B.SUBMITTING: "RELEASE_PROCESSING",
-        B.SUBMITTED: "RELEASE_PROCESSING", B.PROCESSING: "RELEASE_PROCESSING",
-        B.UNKNOWN: "RELEASE_PROCESSING", B.FAILED: "RELEASE_FAILED",
+        B.READY: "PAYOUT_QUEUED",
+        B.SUBMITTING: "RELEASE_PROCESSING",
+        B.SUBMITTED: "RELEASE_PROCESSING",
+        B.PROCESSING: "RELEASE_PROCESSING",
+        B.UNKNOWN: "RELEASE_PROCESSING",
+        B.FAILED: "RELEASE_FAILED",
         B.RECONCILIATION_REQUIRED: "RECONCILIATION_REQUIRED",
     }
+
     for payment in records[:limit]:
         booking = payment.booking
-        release = EscrowRelease.objects.filter(payment=payment).first()
+
+        release = (
+            EscrowRelease.objects.filter(payment=payment)
+            .order_by("-requested_at", "-pk")
+            .first()
+        )
+
         allocation = None
+
         if release:
-            allocation = PayoutAllocation.objects.filter(release=release, retired_at__isnull=True).select_related("batch").order_by("-created_at").first()
-        if payment.status == EscrowPayment.Status.RELEASED or (release and release.status == R.SUCCESSFUL):
+            allocation = (
+                PayoutAllocation.objects.filter(
+                    release=release,
+                    retired_at__isnull=True,
+                )
+                .select_related("batch")
+                .order_by("-created_at")
+                .first()
+            )
+
+        addon = payment.addon_order
+        addon_approved = (
+            not addon
+            or addon.status == BookingAdditionalOrder.Status.APPROVED
+        )
+
+        if (
+            payment.status == EscrowPayment.Status.RELEASED
+            or (release and release.status == R.SUCCESSFUL)
+        ):
             payout_state = "PAID"
+
+        elif not addon_approved:
+            payout_state = "AWAITING_ADDON_APPROVAL"
+
         elif allocation:
-            payout_state = labels.get(allocation.batch.status, "RELEASE_PENDING")
+            payout_state = labels.get(
+                allocation.batch.status,
+                "RELEASE_PROCESSING",
+            )
+
         elif release and release.status == R.FAILED:
             payout_state = "RELEASE_FAILED"
+
         elif payment.status == EscrowPayment.Status.RELEASE_PENDING:
-            payout_state = "RELEASE_PROCESSING" if release and release.status == R.SUBMITTED else "AWAITING_RELEASE_ELIGIBILITY"
+            payout_state = (
+                "RELEASE_PROCESSING"
+                if release and release.status == R.SUBMITTED
+                else "AWAITING_RELEASE_ELIGIBILITY"
+            )
+
         elif payment.status == EscrowPayment.Status.HELD:
             if booking.status == Booking.Status.COMPLETION_REQUESTED:
                 payout_state = "AWAITING_CUSTOMER_CONFIRMATION"
-            elif booking.status == Booking.Status.COMPLETED and not Review.objects.filter(booking=booking).exists():
-                payout_state = "AWAITING_ARTISAN_REVIEW"
             elif booking.status == Booking.Status.COMPLETED:
-                payout_state = "AWAITING_RELEASE_ELIGIBILITY"
+                if not Review.objects.filter(booking=booking).exists():
+                    payout_state = "AWAITING_ARTISAN_REVIEW"
+                else:
+                    payout_state = "AWAITING_RELEASE_ELIGIBILITY"
             else:
                 payout_state = "AWAITING_SERVICE_COMPLETION"
+
         elif payment.status == EscrowPayment.Status.PAYMENT_PENDING:
             payout_state = "PAYMENT_PENDING"
-        elif payment.status in {EscrowPayment.Status.REFUNDED, EscrowPayment.Status.CANCELLED}:
+
+        elif payment.status in {
+            EscrowPayment.Status.REFUNDED,
+            EscrowPayment.Status.CANCELLED,
+        }:
             payout_state = payment.status
+
         elif payment.status == EscrowPayment.Status.DISPUTED:
             payout_state = "ON_HOLD"
+
         else:
-            payout_state = "RELEASE_FAILED" if payment.status == EscrowPayment.Status.FAILED else "ON_HOLD"
+            payout_state = (
+                "RELEASE_FAILED"
+                if payment.status == EscrowPayment.Status.FAILED
+                else "ON_HOLD"
+            )
+
         result.append({
             "booking_id": str(booking.pk),
             "booking_reference": str(booking.pk),
             "payment_id": str(payment.pk),
             "payment_reference": payment.reference,
+            "earning_type": (
+                "ADD_ON" if payment.addon_order_id else "BOOKING"
+            ),
+            "addon_order_id": (
+                str(payment.addon_order_id)
+                if payment.addon_order_id else None
+            ),
+            "addon_order_status": addon.status if addon else None,
             "service_amount_kobo": payment.service_amount_kobo,
             "commission_rate": str(payment.commission_rate),
-            "commission_rate_percent": str(Decimal(payment.commission_rate) * Decimal("100")),
+            "commission_rate_percent": str(
+                Decimal(payment.commission_rate) * Decimal("100")
+            ),
             "commission_kobo": payment.platform_commission_kobo,
             "artisan_net_kobo": payment.artisan_payout_kobo,
             "payment_status": payment.status,
             "escrow_status": payment.status,
             "payout_status": payout_state,
-            "transfer_reference": (allocation.batch.reference if allocation else (release.reference if release else None)),
-            "created_at": booking.created_at,
+            "transfer_reference": (
+                allocation.batch.reference
+                if allocation
+                else release.reference if release else None
+            ),
+            "created_at": payment.created_at,
             "booking_status": booking.status,
         })
-    return result, len(records) > limit
 
+    return result, len(records) > limit
+    
 
 def summary(artisan, *, earnings_offset=0, payouts_offset=0, limit=10):
     today = timezone.localdate()

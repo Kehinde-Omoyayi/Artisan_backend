@@ -1306,100 +1306,120 @@ def notify_request_not_interested(service_request, artisan):
     )
 
 
-def notify_payout_batch(batch, state):
-    """Notify the artisan about one independent booking payout."""
 
+def notify_payout_batch(batch, state):
+    """Notify each individual booking or add-on payout separately."""
     from decimal import Decimal
 
-    messages = {
+    notices = {
         "pending": (
             NotificationEvent.PAYOUT_PENDING,
-            "Booking payout submitted",
-            "Your individual booking payout has been submitted to Flutterwave. "
-            "We will notify you when the bank transfer is confirmed.",
+            "is processing",
+            "has been submitted to Flutterwave. It will only be "
+            "marked paid after provider confirmation.",
         ),
         "successful": (
             NotificationEvent.PAYOUT_SUCCESSFUL,
-            "Booking payout completed",
-            "Flutterwave has confirmed your individual booking payout.",
+            "is complete",
+            "has been confirmed and transferred to your registered "
+            "payout account.",
         ),
         "failed": (
             NotificationEvent.PAYOUT_FAILED,
-            "Booking payout requires attention",
-            "Flutterwave rejected the payout request for this booking. "
-            "Your artisan entitlement remains recorded and the payout "
-            "has not been confirmed as completed. Our support team "
-            "will review the issue. You do not need to submit another request.",
+            "requires review",
+            "was not confirmed by Flutterwave. Your earning remains "
+            "recorded and requires review. No replacement transfer "
+            "has been created.",
         ),
     }
 
-    if state not in messages:
-        raise ValueError(f"Unsupported payout notification state: {state}")
+    if state not in notices:
+        return
 
-    event, subject, message = messages[state]
-    amount = Decimal(batch.amount_kobo) / 100
+    event, status_label, detail = notices[state]
 
-    allocation = (
-        batch.allocations
-        .select_related("release__payment")
-        .first()
+    allocations = list(
+        batch.allocations.filter(
+            retired_at__isnull=True
+        ).select_related(
+            "release__payment__artisan__user",
+            "release__payment__booking__request__category",
+            "release__payment__addon_order",
+        )
     )
 
-    booking_id = (
-        allocation.release.payment.booking_id
-        if allocation and allocation.release.payment
-        else None
-    )
+    for allocation in allocations:
+        release = allocation.release
+        payment = release.payment
 
-    event_time = (
-        batch.completed_at
-        or batch.submitted_at
-        or batch.updated_at
-    )
+        is_addon = bool(payment.addon_order_id)
+        kind = "add-on" if is_addon else "booking"
 
-    event_key = (
-        f"{event}:batch:{batch.pk}:"
-        f"{event_time.isoformat() if event_time else 'current'}"
-    )
+        target = (
+            _addon_label(payment)
+            if is_addon
+            else _booking_label(payment)
+        )
 
-    receipt = [{
-        "kind": "payout_batch_receipt_pdf",
-        "batch_id": str(batch.pk),
-        "filename": f"payout-{batch.reference}.pdf",
-    }]
+        amount = Decimal(allocation.amount_kobo) / Decimal("100")
 
-    schedule_email(
-        event_key=event_key,
-        recipient=batch.artisan.user,
-        subject=subject,
-        message=(
-            f"{message} "
+        subject = f"Your {kind} payout {status_label}"
+        message = (
+            f"Your {kind} payout for {target} {status_label}. "
+            f"{detail} "
             f"Amount: NGN {amount:,.2f}. "
-            f"Reference: {batch.reference}."
-        ),
-        action_url="/payments/earnings/",
-        action_label="View booking payout",
-        popup="toast" if state == "failed" else None,
-        extra_data={
-            "notification_kind": "booking_payout",
-            "payout_batch_id": str(batch.pk),
-            "payout_reference": batch.reference,
-            "payout_status": batch.status,
-            "booking_id": str(booking_id) if booking_id else "",
-        },
-        attachments=receipt if state == "successful" else None,
-    )
+            f"Transfer reference: {batch.reference}."
+        )
 
-    if state == "failed":
-        notify_support(
-            event_key=f"{event_key}:support",
-            subject=f"Booking payout requires review: {batch.reference}",
-            message=(
-                f"An individual artisan booking payout failed. "
-                f"Booking: {booking_id or 'Unavailable'}. "
-                f"Amount: NGN {amount:,.2f}. "
-                f"Reference: {batch.reference}. "
-                f"Batch ID: {batch.pk}. "
-                f"Finance review is required before another submission."
+        receipt = None
+
+        if state == "successful":
+            receipt = [{
+                "kind": "payout_receipt_pdf",
+                "payment_id": str(payment.pk),
+                "filename": f"payout-receipt-{payment.pk}.pdf",
+            }]
+
+        schedule_email(
+            event_key=(
+                f"{event}:batch:{batch.pk}:payment:{payment.pk}"
             ),
+            recipient=payment.artisan.user,
+            subject=subject,
+            message=message,
+            action_url=payment_link(payment),
+            action_label=(
+                "View add-on payout"
+                if is_addon
+                else "View booking payout"
+            ),
+            popup="toast",
+            extra_data={
+                "payment_id": str(payment.pk),
+                "payment_reference": payment.reference,
+                "booking_id": str(payment.booking_id),
+                "addon_order_id": (
+                    str(payment.addon_order_id)
+                    if is_addon else None
+                ),
+                "earning_type": (
+                    "ADD_ON" if is_addon else "BOOKING"
+                ),
+                "target_label": target,
+                "service_amount_kobo": int(
+                    payment.service_amount_kobo or 0
+                ),
+                "commission_kobo": int(
+                    payment.platform_commission_kobo or 0
+                ),
+                "artisan_net_kobo": int(allocation.amount_kobo),
+                "payout_batch_id": str(batch.pk),
+                "payout_reference": batch.reference,
+                "release_reference": release.reference,
+                "provider_transfer_id": (
+                    batch.provider_transfer_id or ""
+                ),
+                "payout_status": state.upper(),
+            },
+            attachments=receipt,
         )
