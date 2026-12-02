@@ -189,6 +189,7 @@ class ConversationBookingSummarySerializer(serializers.Serializer):
     service_name = serializers.SerializerMethodField()
     customer_name = serializers.SerializerMethodField()
     artisan_name = serializers.SerializerMethodField()
+    review = serializers.SerializerMethodField()
 
     def get_service_name(self, obj) -> str:
         category = getattr(getattr(obj, "request", None), "category", None)
@@ -204,6 +205,20 @@ class ConversationBookingSummarySerializer(serializers.Serializer):
 
         return _person_name(getattr(obj, "artisan", None))
 
+
+    def get_review(self, obj):
+        from reviews.models import Review
+
+        review = Review.objects.filter(booking_id=obj.pk).values(
+            "rating", "comment", "created_at"
+        ).first()
+        if not review:
+            return None
+        return {
+            "rating": review["rating"],
+            "comment": review["comment"] or "",
+            "created_at": review["created_at"],
+        }
 
 class ConversationPaymentSummarySerializer(serializers.Serializer):
     id = serializers.UUIDField()
@@ -397,6 +412,19 @@ class OfferSerializer(serializers.ModelSerializer):
         ]
 
 
+class ConversationOfferHistorySerializer(OfferSerializer):
+    revisions = serializers.SerializerMethodField()
+
+    class Meta(OfferSerializer.Meta):
+        fields = OfferSerializer.Meta.fields + ["revisions"]
+
+    def get_revisions(self, obj):
+        revisions = obj.revisions.select_related("actor").order_by("created_at", "pk")
+        return OfferRevisionSerializer(
+            revisions, many=True, context=self.context
+        ).data
+
+        
 class OfferMaterialInputSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=120, trim_whitespace=True)
     quantity = serializers.DecimalField(
@@ -872,6 +900,7 @@ class ConversationDetailSerializer(ConversationListSerializer):
     payment = serializers.SerializerMethodField()
     additional_orders = serializers.SerializerMethodField()
     active_offer = serializers.SerializerMethodField()
+    offer_history = serializers.SerializerMethodField()
     available_actions = serializers.SerializerMethodField()
     request_options = serializers.SerializerMethodField()
     description_confirmed_at = serializers.SerializerMethodField()
@@ -986,15 +1015,15 @@ class ConversationDetailSerializer(ConversationListSerializer):
         booking = getattr(obj, "_booking", None)
         return ConversationBookingSummarySerializer(booking).data if booking else None
 
-    @extend_schema_field(ConversationPaymentSummarySerializer(allow_null=True))
+    @extend_schema_field(serializers.JSONField(allow_null=True))
     def get_payment(self, obj):
         booking = getattr(obj, "_booking", None)
         payment = getattr(booking, "escrow_payment", None) if booking else None
-        return (
-            ConversationPaymentSummarySerializer(payment, context=self.context).data
-            if payment
-            else None
-        )
+        if not payment:
+            return None
+        from payments.serializers import PaymentSerializer
+
+        return PaymentSerializer(payment, context=self.context).data
 
     @extend_schema_field(AdditionalOrderSerializer(many=True))
     def get_additional_orders(self, obj):
@@ -1024,10 +1053,24 @@ class ConversationDetailSerializer(ConversationListSerializer):
         )
         return ConversationDisputeCaseSummarySerializer(case).data if case else None
 
-    @extend_schema_field(OfferSerializer(allow_null=True))
+    @extend_schema_field(ConversationOfferHistorySerializer(allow_null=True))
     def get_active_offer(self, obj):
         offer = getattr(obj, "_active_offer", None)
-        return OfferSerializer(offer, context=self.context).data if offer else None
+        return (
+            ConversationOfferHistorySerializer(offer, context=self.context).data
+            if offer else None
+        )
+
+    @extend_schema_field(ConversationOfferHistorySerializer(many=True))
+    def get_offer_history(self, obj):
+        offers = (
+            obj.offers.all()
+            .prefetch_related("materials", "revisions__actor")
+            .order_by("created_at", "pk")
+        )
+        return ConversationOfferHistorySerializer(
+            offers, many=True, context=self.context
+        ).data
 
     def get_available_actions(self, obj) -> list[str]:
         return getattr(obj, "_available_actions", [])
@@ -1202,6 +1245,7 @@ class ConversationDetailSerializer(ConversationListSerializer):
             "payment",
             "additional_orders",
             "active_offer",
+            "offer_history",
             "available_actions",
             "journey",
             "dispute_case",

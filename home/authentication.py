@@ -46,6 +46,22 @@ def _is_password_maintenance_path(path):
     )
 
 
+def _mandatory_review_gate_allowed(request):
+    """Permit only review submission, logout, and a narrow pending-review probe."""
+    path = request.path_info.rstrip("/") + "/"
+    method = str(request.method or "").upper()
+    if method == "POST" and path in {"/api/v1/reviews/", "/api/v1/logout/"}:
+        return True
+    query = getattr(request, "query_params", None)
+    if query is None:
+        query = getattr(request, "GET", {})
+    return (
+        method == "GET"
+        and path == "/api/v1/booking/"
+        and str(query.get("review_pending") or "") == "1"
+    )
+
+
 def _is_active_manager(user) -> bool:
     """True when the account holds an active manager profile (manager app)."""
     try:
@@ -145,5 +161,28 @@ class MarketplaceJWTAuthentication(JWTAuthentication):
                 raise StaffSecuritySetupRequired()
             if not _is_staff_work_path_allowed(user, path):
                 raise StaffAccessRestricted()
+
+        # Apply the mandatory review gate centrally, including safe GET requests.
+        if not is_staff_account(user) and not _mandatory_review_gate_allowed(request):
+            from booking.models import Booking
+
+            pending = (
+                Booking.objects.filter(
+                    customer__user_id=user.pk,
+                    status=Booking.Status.COMPLETED,
+                    review__isnull=True,
+                )
+                .order_by("created_at")
+                .values("pk")
+                .first()
+            )
+            if pending:
+                raise PermissionDenied(
+                    detail=(
+                        "Submit your required artisan review before continuing. "
+                        f"Booking {pending['pk']} is awaiting your review."
+                    ),
+                    code="MANDATORY_ARTISAN_REVIEW_REQUIRED",
+                )
 
         return user, validated_token

@@ -1340,6 +1340,14 @@ def mark_payment_release_pending(payment_id):
             .get(pk=payment_id)
         )
 
+        # This domain-level gate also protects retries and legacy queued tasks.
+        from reviews.models import Review
+
+        if not Review.objects.filter(booking=booking).exists():
+            raise ValueError(
+                "A mandatory artisan review is required before payout release."
+            )
+
         if payment.status == EscrowPayment.Status.RELEASED:
             release = EscrowRelease.objects.filter(
                 payment=payment

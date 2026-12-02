@@ -254,6 +254,12 @@ def release_artisan_payout(payment_id):
     if not payment:
         return {"status": "NOT_FOUND"}
 
+    # A task queued by an older completion flow must not release escrow before review.
+    from reviews.models import Review
+
+    if not Review.objects.filter(booking_id=payment.booking_id).exists():
+        return {"status": "AWAITING_ARTISAN_REVIEW"}
+
     if payment.status != EscrowPayment.Status.RELEASE_PENDING:
         return {"status": "NOT_RELEASE_PENDING"}
 

@@ -99,6 +99,16 @@ class BookingListCreateView(generics.ListCreateAPIView):
             .filter(Q(customer__user_id=user.id) | Q(artisan__user_id=user.id))
             .order_by("-updated_at")
         )
+        if (
+            self.request.method == "GET"
+            and self.request.query_params.get("review_pending") == "1"
+        ):
+            return queryset.filter(
+                customer__user_id=user.id,
+                status=Booking.Status.COMPLETED,
+                review__isnull=True,
+            ).order_by("created_at")
+
         booking_status = self.request.query_params.get("status")
 
         if booking_status:
@@ -790,9 +800,10 @@ class BookingCustomerCompleteView(APIView):
         tags=["Bookings"],
         summary="Confirm booking completion",
         description=(
-            "The customer confirms service completion. Each qualifying "
-            "escrow payment is independently moved to payout processing. "
-            "Artisan review is not required before payout initiation."
+            "The customer confirms service completion. Original and approved "
+            "add-on escrow payments remain held until the customer submits the "
+            "required artisan review. Each qualifying payment is then released "
+            "independently."
         ),
         request=None,
         responses={
@@ -888,31 +899,11 @@ class BookingCustomerCompleteView(APIView):
                     update_fields=["status", "updated_at"]
                 )
 
-            payments_to_release = [
+            # Escrow remains held until ReviewSerializer records the review.
+            payments_awaiting_review = [
                 base_payment,
                 *addon_payments,
             ]
-
-            payout_release_records = []
-
-            for payment in payments_to_release:
-                release = mark_payment_release_pending(
-                    payment.pk
-                )
-
-                payout_release_records.append(
-                    (payment.pk, release.pk)
-                )
-
-                payment_id = str(payment.pk)
-
-                # Queue only after the entire database transaction commits.
-                transaction.on_commit(
-                    lambda pid=payment_id: (
-                        release_artisan_payout.delay(pid)
-                    ),
-                    robust=True,
-                )
 
             BookingStatusHistory.objects.create(
                 booking=booking,
@@ -933,7 +924,7 @@ class BookingCustomerCompleteView(APIView):
 
         states = payment_payout_states(
             booking.artisan,
-            [payment.pk for payment in payments_to_release],
+            [payment.pk for payment in payments_awaiting_review],
         )
 
         data = BookingSerializer(
@@ -949,17 +940,11 @@ class BookingCustomerCompleteView(APIView):
                     {"status": "PAYOUT_QUEUED"},
                 ),
             }
-            for payment in payments_to_release
+            for payment in payments_awaiting_review
         ]
 
-        data["payout_initiated"] = True
-        data["payout_release_records"] = [
-            {
-                "payment_id": str(payment_id),
-                "release_id": str(release_id),
-            }
-            for payment_id, release_id in payout_release_records
-        ]
+        data["payout_initiated"] = False
+        data["payout_release_records"] = []
 
         return Response(data)
 

@@ -185,6 +185,54 @@ class MandatoryReviewLifecycleTests(ReviewRulesTests):
         self.assertEqual(payment.status, EscrowPayment.Status.RELEASE_PENDING)
         self.assertTrue(EscrowRelease.objects.filter(payment=payment).exists())
 
+    def test_customer_completion_keeps_escrow_held_until_review(self):
+        from rest_framework.test import APIClient
+        from payments.models import EscrowPayment, EscrowRelease
+
+        now = timezone.now()
+        self.booking.status = Booking.Status.COMPLETION_REQUESTED
+        self.booking.artisan_completed_at = now
+        self.booking.customer_completed_at = None
+        self.booking.payout_eligible_at = None
+        self.booking.save(update_fields=[
+            "status", "artisan_completed_at", "customer_completed_at",
+            "payout_eligible_at", "updated_at",
+        ])
+        payment = EscrowPayment.objects.create(
+            booking=self.booking,
+            customer=self.user,
+            artisan=self.artisan,
+            reference="REVIEW-COMPLETION-HELD",
+            service_amount_kobo=11200,
+            customer_fee_kobo=15000,
+            total_amount_kobo=26200,
+            commission_rate="0.1000",
+            platform_commission_kobo=1120,
+            artisan_payout_kobo=10080,
+            status=EscrowPayment.Status.HELD,
+            verified_at=now,
+            held_at=now,
+            provider_transaction_id="review-completion-confirm-tx",
+            provider_status="successful",
+        )
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        response = client.post(
+            f"/api/v1/booking/{self.booking.pk}/confirm-completion/",
+            {}, format="json",
+            HTTP_IDEMPOTENCY_KEY="review-completion-held-test",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(response.data["payout_initiated"])
+        self.booking.refresh_from_db()
+        payment.refresh_from_db()
+        self.assertEqual(self.booking.status, Booking.Status.COMPLETED)
+        self.assertIsNone(self.booking.payout_eligible_at)
+        self.assertEqual(payment.status, EscrowPayment.Status.HELD)
+        self.assertFalse(EscrowRelease.objects.filter(payment=payment).exists())
+        self.booking.request.refresh_from_db()
+        self.assertEqual(self.booking.request.status, ServiceRequest.Status.COMPLETED)
+
     def test_completed_service_chat_is_locked_before_and_after_review_finalization(self):
         from conversations.models import Conversation
         from conversations.services import send_message
@@ -203,6 +251,11 @@ class MandatoryReviewLifecycleTests(ReviewRulesTests):
         conversation.refresh_from_db()
         with self.assertRaises(PermissionDenied):
             send_message(conversation=conversation, user=self.artisan.user, body="Thanks")
+        from conversations.services import hydrate_conversation
+
+        hydrate_conversation(conversation, user=self.user, unread_count=True)
+        self.assertEqual(conversation._booking.pk, self.booking.pk)
+        self.assertEqual(conversation._available_actions, [])
 
     def test_non_support_user_cannot_read_platform_feedback(self):
         from rest_framework.test import APIClient

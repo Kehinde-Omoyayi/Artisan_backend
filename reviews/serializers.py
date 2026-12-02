@@ -1,7 +1,8 @@
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from rest_framework import serializers
 
-from booking.models import Booking
+from booking.models import Booking, BookingAdditionalOrder
 from notifications.events import notify_review_received
 from conversations.events import record_booking_event
 from core.services import create_audit_log
@@ -69,9 +70,23 @@ class ReviewSerializer(serializers.ModelSerializer):
                     service_request.save(update_fields=["status", "closed_at", "updated_at"])
                 from payments.models import EscrowPayment
                 from payments.services import mark_payment_release_pending
-                payments = list(EscrowPayment.objects.filter(
-                    booking=booking, status=EscrowPayment.Status.HELD
-                ).order_by("created_at", "pk"))
+                # Queue newly held payments and resume legacy RELEASE_PENDING
+                # payments. The task and allocation checks are idempotent.
+                payments = list(
+                    EscrowPayment.objects.select_for_update(of=("self",))
+                    .filter(
+                        booking=booking,
+                        status__in=[
+                            EscrowPayment.Status.HELD,
+                            EscrowPayment.Status.RELEASE_PENDING,
+                        ],
+                    )
+                    .filter(
+                        Q(addon_order__isnull=True)
+                        | Q(addon_order__status=BookingAdditionalOrder.Status.APPROVED)
+                    )
+                    .order_by("created_at", "pk")
+                )
                 for payment in payments:
                     mark_payment_release_pending(payment.pk)
                     transaction.on_commit(
@@ -79,6 +94,13 @@ class ReviewSerializer(serializers.ModelSerializer):
                             "payments.tasks", fromlist=["release_artisan_payout"]
                         ).release_artisan_payout.delay(payment_id), robust=True
                     )
+                # Resume any legacy READY payout batch paused before review.
+                transaction.on_commit(
+                    lambda booking_id=str(booking.pk): __import__(
+                        "payments.payouts", fromlist=["resume_review_blocked_batches"]
+                    ).resume_review_blocked_batches(booking_id),
+                    robust=True,
+                )
         except IntegrityError as exc:
             raise serializers.ValidationError({"booking": "This booking has already been reviewed."}) from exc
 

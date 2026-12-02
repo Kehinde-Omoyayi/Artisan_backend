@@ -290,8 +290,16 @@ def eligible_sources(
     No earnings accumulation across different bookings is performed here.
     """
 
+    from reviews.models import Review
+
     qs = documented_sources(qs).filter(
         payment__status=EscrowPayment.Status.RELEASE_PENDING,
+    ).filter(
+        Exists(
+            Review.objects.filter(
+                booking_id=OuterRef("payment__booking_id")
+            )
+        )
     ).filter(
         Q(
             status=EscrowRelease.Status.PENDING,

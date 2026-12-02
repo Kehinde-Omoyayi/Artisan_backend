@@ -127,6 +127,77 @@ def _allocations(batch):
     return list(batch.allocations.select_related("release__payment").order_by("release_id"))
 
 
+def _has_unreviewed_allocations(rows):
+    from reviews.models import Review
+
+    return any(
+        not Review.objects.filter(
+            booking_id=row.release.payment.booking_id
+        ).exists()
+        for row in rows
+    )
+
+
+def _pause_ready_batch_for_review(batch, rows):
+    marker = "mandatory_artisan_review_pending"
+    if batch.failure_code != marker or batch.next_action_at is not None:
+        batch.failure_code = marker
+        batch.failure_reason = (
+            "Payout paused until every linked booking has a submitted artisan review."
+        )
+        batch.next_action_at = None
+        batch.save(
+            update_fields=["failure_code", "failure_reason", "next_action_at"]
+        )
+        _event(
+            batch,
+            rows,
+            "PAYOUT_PREFLIGHT_BLOCKED",
+            f"mandatory-review:{batch.pk}",
+            code=marker,
+        )
+    return True
+
+
+@transaction.atomic
+def _pause_unreviewed_ready_batch(batch_id):
+    batch = PayoutBatch.objects.select_for_update().filter(
+        pk=batch_id, status=B.READY
+    ).first()
+    if batch is None:
+        return False
+    rows = _allocations(batch)
+    if not _has_unreviewed_allocations(rows):
+        return False
+    return _pause_ready_batch_for_review(batch, rows)
+
+
+def resume_review_blocked_batches(booking_id):
+    # Resume pre-existing READY batches after the booking review commits.
+    from .tasks import submit_payout_batch
+
+    batch_ids = list(
+        PayoutBatch.objects.filter(
+            status=B.READY,
+            failure_code="mandatory_artisan_review_pending",
+            allocations__release__payment__booking_id=booking_id,
+        ).values_list("pk", flat=True).distinct()
+    )
+    for batch_id in batch_ids:
+        updated = PayoutBatch.objects.filter(
+            pk=batch_id,
+            status=B.READY,
+            failure_code="mandatory_artisan_review_pending",
+        ).update(
+            failure_code="",
+            failure_reason="",
+            next_action_at=timezone.now(),
+        )
+        if updated:
+            submit_payout_batch.delay(str(batch_id))
+    return len(batch_ids)
+
+
 def assert_batch_consistent(batch, allocations=None):
     rows = _allocations(batch) if allocations is None else allocations
     if not rows or sum(row.amount_kobo for row in rows) != batch.amount_kobo or batch.currency != "NGN":
@@ -335,6 +406,11 @@ def _authorize(
 
     rows = _allocations(batch)
 
+    # Recheck after source rows are locked to close the review submission race.
+    if _has_unreviewed_allocations(rows):
+        _pause_ready_batch_for_review(batch, rows)
+        return None
+
     release_ids = [
         allocation.release_id for allocation in rows
     ]
@@ -513,6 +589,9 @@ def _record_submission(batch_id, state, *, response, ident=None, provider_state=
 def submit(batch_id):
     if not settings.ARTISAN_PAYOUTS_ENABLED:
         return "PAYOUTS_PAUSED"
+    # Pause a legacy READY batch before leasing the wallet or calling Flutterwave.
+    if _pause_unreviewed_ready_batch(batch_id):
+        return "AWAITING_ARTISAN_REVIEW"
     token, batch = _wallet_lease(batch_id)
     if not token:
         return "NOT_CLAIMED"
@@ -548,7 +627,14 @@ def submit(batch_id):
             return "PREFLIGHT_BLOCKED"
         authorized = _authorize(batch, token, destination, digest, fee, available, quote, quoted_at)
         if not authorized:
-            return "PREFLIGHT_BLOCKED"
+            current = PayoutBatch.objects.filter(pk=batch_id).values_list(
+                "failure_code", flat=True
+            ).first()
+            return (
+                "AWAITING_ARTISAN_REVIEW"
+                if current == "mandatory_artisan_review_pending"
+                else "PREFLIGHT_BLOCKED"
+            )
         identity = {"account_number": number, "beneficiary_name": name}
         try:
             response = client.create_transfer(

@@ -2620,7 +2620,7 @@ def _booking_for_conversation(conversation):
     if (
         conversation.conversation_type != Conversation.ConversationType.SERVICE
         or not conversation.service_request_id
-        or conversation.service_request.status in ("DRAFT", "CLOSED")
+        or conversation.service_request.status == "DRAFT"
         or not conversation.customer_id
         or not conversation.artisan_id
     ):
@@ -2653,7 +2653,8 @@ def _available_actions(*, conversation, user, booking=None, offer=None):
         conversation.service_request_id
         and conversation.service_request.status == "CLOSED"
     ):
-        return actions
+        # Closed conversations are read-only archives, not active chat rooms.
+        return []
     # A cancelled, declined or completed booking is closed history. It is still
     # displayed, but it must not own the room's controls: the artisan can put a
     # new (or the same) agreement in front of the customer and the customer gets
