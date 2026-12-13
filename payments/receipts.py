@@ -108,7 +108,7 @@ def _service_label(payment) -> str:
     request_obj = getattr(booking, "request", None)
     if payment.addon_order_id:
         base = getattr(getattr(request_obj, "category", None), "name", "") or ""
-        return f"{base} — separate add-on" if base else "Separate add-on"
+        return f"{base} (separate add-on)" if base else "Separate add-on"
     category = getattr(request_obj, "category", None)
     return getattr(category, "name", "") or "Service booking"
 
@@ -153,7 +153,6 @@ def build_receipt(payment, viewer: str) -> dict:
         "payee_name": payee,
         "service": _service_label(payment),
         "method": payment_method(payment),
-        "provider_reference": str(payment.provider_transaction_id or ""),
         "booking_id": str(payment.booking_id or ""),
         "viewer": viewer,
         "generated_at": timezone.now().isoformat(),
@@ -316,9 +315,48 @@ def payout_batch_receipt_pdf(batch_id, *, recipient_email) -> bytes:
            pdf_doc.text(pdf_doc.LEFT, 654, f"Transferred: {pdf_doc.money(_naira(batch.amount_kobo))}", font="F2", size=21),
            pdf_doc.text(pdf_doc.LEFT, 625, "One confirmed outgoing transfer", size=11, rgb=pdf_doc.GREEN)]
     y = 568
-    for label, value in (("Batch reference", batch.reference), ("Flutterwave transfer ID", batch.provider_transfer_id),
+    for label, value in (("Batch reference", batch.reference), ("Payment transfer ID", batch.provider_transfer_id),
                          ("Confirmed", pdf_doc.long_date(batch.completed_at)), ("Individual earnings settled", str(count)),
                          ("Destination", f"Registered payout account ending {batch.account_last4}")):
         y = pdf_doc.row(ops, y, label, value)
     ops.append(pdf_doc.text(pdf_doc.LEFT, y - 28, "See your earnings history for the individual booking and add-on allocations.", size=9))
     return pdf_doc.assemble("".join(ops).encode("latin-1", "replace"))
+
+
+def build_promotion_receipt(payment, viewer: str = "artisan") -> dict:
+    """Booking-receipt-shaped proof for a provider-verified promotion payment.
+
+    Promotion purchases do not enter the booking escrow ledger. This adapter
+    reuses the stable receipt identity, timestamp and method formatting while
+    preserving the promotion payment's own approved price snapshot.
+    """
+    available = bool(
+        payment.verified_at
+        and payment.status in {"VERIFIED", "REFUND_PENDING", "PARTIALLY_REFUNDED", "REFUNDED"}
+    )
+    campaign = getattr(payment, "campaign", None)
+    artisan = getattr(campaign, "artisan", None)
+    user = getattr(artisan, "user", None)
+    payer_name = _plain_name(user)
+    amount = _naira(payment.amount_kobo)
+    target = getattr(getattr(campaign, "inventory", None), "target_label", "") or "Approved promotion target"
+    plan = getattr(campaign, "plan_name_snapshot", "") or "Promotion"
+    issued = payment.verified_at if available else None
+    return {
+        "available": available,
+        "number": receipt_number(payment) if available else "",
+        "reference": payment.reference if available else "",
+        "status": payment.status if available else "",
+        "status_label": "Verified promotion payment" if available else "",
+        "issued_at": issued.isoformat() if issued else "",
+        "issued_label": _human_moment(issued),
+        "currency": payment.currency,
+        "amounts": {"promotion": amount, "total": amount} if available else {},
+        "payer_name": payer_name if available else "",
+        "payee_name": "Artisan Marketplace" if available else "",
+        "service": f"{plan} · {target}" if available else "",
+        "method": payment_method(payment) if available else "",
+        "campaign_id": str(campaign.pk) if available and campaign else "",
+        "viewer": viewer,
+        "generated_at": timezone.now().isoformat(),
+    }

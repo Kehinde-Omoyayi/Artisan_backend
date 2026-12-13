@@ -165,26 +165,29 @@ def run_campaign_dispatch(self, job_id):
     if not campaign:
         jobs.mark_failed(job_id, "Campaign no longer exists.")
         return {"status": "missing_campaign"}
+    Campaign.objects.filter(pk=campaign.pk, status__in=[Campaign.Status.QUEUED, Campaign.Status.DISPATCHING]).update(status=Campaign.Status.SENDING)
+    campaign.refresh_from_db()
     try:
         built = campaigns.build_recipients(campaign)
         total = built["created"]
-        sent_total = 0
+        accepted_total = 0
         while True:
             batch = campaigns.dispatch(campaign)
-            sent_total += batch["sent"]
-            jobs.mark_progress(job_id, min(total, sent_total), total=total)
+            accepted_total += batch["sent"] + batch.get("enqueued", 0)
+            jobs.mark_progress(job_id, min(total, accepted_total), total=total)
             if batch["remaining"] == 0:
                 break
             if BackgroundJob.objects.filter(pk=job_id, status=BackgroundJob.Status.CANCELLED).exists():
-                return {"status": "cancelled", "sent": sent_total}
+                return {"status": "cancelled", "accepted": accepted_total}
         Campaign.objects.filter(pk=campaign.pk).update(dispatch_summary={
-            "sent": sent_total,
+            "accepted_for_delivery": accepted_total,
             "skipped": built["skipped"],
             "at": timezone.now().isoformat(),
         })
-        jobs.mark_succeeded(job_id, {"sent": sent_total, "skipped": built["skipped"]})
-        return {"status": "ok", "sent": sent_total}
+        jobs.mark_succeeded(job_id, {"accepted_for_delivery": accepted_total, "skipped": built["skipped"]})
+        return {"status": "queued_for_delivery", "accepted_for_delivery": accepted_total}
     except Exception as exc:  # pragma: no cover
+        Campaign.objects.filter(pk=campaign.pk).update(status=Campaign.Status.FAILED)
         jobs.mark_failed(job_id, exc)
         raise
 

@@ -225,6 +225,21 @@ class PlatformConfigVersion(models.Model):
         return f"{self.key} v{self.version}"
 
 
+class PlatformConfigLock(models.Model):
+    """Per-key row lock serialising competing configuration writes."""
+
+    key = models.CharField(max_length=80, primary_key=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Platform configuration lock"
+        verbose_name_plural = "Platform configuration locks"
+
+    def __str__(self):
+        return self.key
+
+
 class ConfigChangeRequest(models.Model):
     """Proposed configuration change; sensitive keys need a second approver."""
 
@@ -257,6 +272,9 @@ class ConfigChangeRequest(models.Model):
     )
     decided_at = models.DateTimeField(null=True, blank=True)
     applied_version = models.PositiveIntegerField(null=True, blank=True)
+    # The version observed when this proposal was created. An approval is refused
+    # if another request has already changed the same key.
+    expected_version = models.PositiveIntegerField(default=0)
     effective_from = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -431,8 +449,13 @@ class Campaign(models.Model):
         DRAFT = "DRAFT", "Draft"
         PENDING_APPROVAL = "PENDING_APPROVAL", "Awaiting approval"
         SCHEDULED = "SCHEDULED", "Scheduled"
+        QUEUED = "QUEUED", "Queued"
+        DISPATCHED = "DISPATCHED", "Queued for delivery"
+        SENDING = "SENDING", "Sending"
         DISPATCHING = "DISPATCHING", "Dispatching"
-        SENT = "SENT", "Sent"
+        COMPLETED = "COMPLETED", "Completed"
+        COMPLETED_WITH_FAILURES = "COMPLETED_WITH_FAILURES", "Completed with failures"
+        SENT = "SENT", "Sent (legacy)"
         CANCELLED = "CANCELLED", "Cancelled"
         FAILED = "FAILED", "Failed"
 
@@ -443,6 +466,7 @@ class Campaign(models.Model):
         SMS = "SMS", "SMS"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=140, blank=True, default="")
     title = models.CharField(max_length=140)
     subject = models.CharField(max_length=160, blank=True, default="")
     body = models.TextField()
@@ -454,7 +478,7 @@ class Campaign(models.Model):
     audience_count = models.PositiveIntegerField(default=0)
     suppressed_count = models.PositiveIntegerField(default=0)
     invalid_contact_count = models.PositiveIntegerField(default=0)
-    status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    status = models.CharField(max_length=30, choices=Status.choices, default=Status.DRAFT, db_index=True)
     requires_approval = models.BooleanField(default=True)
     notes = models.CharField(max_length=500, blank=True, default="")
     scheduled_for = models.DateTimeField(null=True, blank=True)
@@ -492,6 +516,7 @@ class Campaign(models.Model):
 class CampaignDelivery(models.Model):
     class Status(models.TextChoices):
         QUEUED = "QUEUED", "Queued"
+        SENDING = "SENDING", "Sending"
         SENT = "SENT", "Sent"
         DELIVERED = "DELIVERED", "Delivered"
         FAILED = "FAILED", "Failed"

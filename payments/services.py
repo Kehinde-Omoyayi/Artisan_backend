@@ -170,17 +170,26 @@ def prepare_booking_payment(*, booking):
                 conversation__service_request_id=booking.request_id,
                 status=Offer.Status.ACCEPTED,
             ).order_by("-created_at").first()
-        if not accepted_offer or accepted_offer.commission_rate is None or accepted_offer.platform_commission_kobo is None or accepted_offer.artisan_net_kobo is None:
+        if (not accepted_offer or accepted_offer.commission_rate is None
+                or accepted_offer.platform_commission_kobo is None
+                or accepted_offer.artisan_net_kobo is None
+                or accepted_offer.customer_fee_kobo is None):
             raise ValueError("Accepted quotation financial terms are unavailable. Payment is blocked pending finance reconciliation.")
-        if accepted_offer.total_amount != booking.price_agreed or accepted_offer.artisan_net_kobo < 10_000:
+        from payments.payout_eligibility import minimum_kobo
+        if accepted_offer.total_amount != booking.price_agreed or accepted_offer.artisan_net_kobo < minimum_kobo():
             raise ValueError("Accepted quotation financial terms do not match this booking or fail the per-booking minimum.")
-        amounts = calculate_booking_money(service_amount_kobo)
-        amounts.update({
+        # Accepted-offer snapshots are authoritative. In particular the customer
+        # fee must not be recalculated from the manager's current rule at checkout.
+        amounts = {
+            "service_amount_kobo": service_amount_kobo,
+            "customer_fee_kobo": int(accepted_offer.customer_fee_kobo),
+            "total_amount_kobo": service_amount_kobo + int(accepted_offer.customer_fee_kobo),
             "commission_rate": accepted_offer.commission_rate,
-            "platform_commission_kobo": accepted_offer.platform_commission_kobo,
-            "artisan_payout_kobo": accepted_offer.artisan_net_kobo,
-        })
-        if amounts["platform_commission_kobo"] + amounts["artisan_payout_kobo"] != service_amount_kobo:
+            "platform_commission_kobo": int(accepted_offer.platform_commission_kobo),
+            "artisan_payout_kobo": int(accepted_offer.artisan_net_kobo),
+        }
+        if (amounts["platform_commission_kobo"] + amounts["artisan_payout_kobo"] != service_amount_kobo
+                or amounts["customer_fee_kobo"] < 0):
             raise ValueError("Accepted quotation financial snapshot is inconsistent. Payment is blocked.")
         return EscrowPayment.objects.create(
             booking=booking, customer=booking.customer.user, artisan=booking.artisan,
@@ -235,7 +244,21 @@ def prepare_additional_order_payment(*, order, user):
         service_amount_kobo = int((locked_order.accepted_offer.amount * Decimal("100")).quantize(Decimal("1")))
         if service_amount_kobo <= 0 or service_amount_kobo % 100:
             raise ValueError("Add-on amount must be a positive whole NGN amount for the current Flutterwave integration.")
-        amounts = calculate_booking_money(service_amount_kobo)
+        accepted_offer = locked_order.accepted_offer
+        if (accepted_offer.customer_fee_kobo is None or accepted_offer.commission_rate is None
+                or accepted_offer.platform_commission_kobo is None or accepted_offer.artisan_net_kobo is None):
+            raise ValueError("Accepted add-on financial terms are unavailable. Payment is blocked pending finance reconciliation.")
+        amounts = {
+            "service_amount_kobo": service_amount_kobo,
+            "customer_fee_kobo": int(accepted_offer.customer_fee_kobo),
+            "total_amount_kobo": service_amount_kobo + int(accepted_offer.customer_fee_kobo),
+            "commission_rate": accepted_offer.commission_rate,
+            "platform_commission_kobo": int(accepted_offer.platform_commission_kobo),
+            "artisan_payout_kobo": int(accepted_offer.artisan_net_kobo),
+        }
+        if (amounts["platform_commission_kobo"] + amounts["artisan_payout_kobo"] != service_amount_kobo
+                or amounts["customer_fee_kobo"] < 0):
+            raise ValueError("Accepted add-on financial snapshot is inconsistent. Payment is blocked.")
         return EscrowPayment.objects.create(
             booking=booking,
             addon_order=locked_order,
@@ -1190,8 +1213,20 @@ def verify_and_hold_payment(payment_id, provider_transaction_id=None):
         if payment_snapshot.addon_order_id:
             from booking.models import BookingAdditionalOrder
             BookingAdditionalOrder.objects.select_for_update(of=("self",)).get(pk=payment_snapshot.addon_order_id)
-        payment = EscrowPayment.objects.select_for_update(of=("self",)).select_related("booking", "artisan", "addon_order").get(pk=payment_id)
+        payment = EscrowPayment.objects.select_for_update(of=("self",)).select_related(
+            "booking__request__category",
+            "booking__request__service",
+            "customer",
+            "artisan__user",
+            "addon_order__accepted_offer",
+        ).get(pk=payment_id)
         if payment.status in {EscrowPayment.Status.HELD, EscrowPayment.Status.DISPUTED}:
+            # Backfill the receipt for a payment that was verified before the
+            # receipt feature was deployed. The OneToOne receipt row and outbox
+            # key make this safe when webhook callbacks are repeated.
+            if payment.verified_at:
+                from .receipt_email import create_escrow_payment_receipt
+                create_escrow_payment_receipt(payment)
             return payment
         # A cancelled link is still verifiable: if the provider confirms money, it
         # must be recorded (HELD + refund review) rather than silently dropped.
@@ -1289,6 +1324,10 @@ def verify_and_hold_payment(payment_id, provider_transaction_id=None):
             payment.failure_reason = "Provider confirmed this payment after the booking stopped being payable. Refund review required." if orphaned else ""
         payment.provider_transaction_id = payment.provider_transaction_id or provider_id
         payment.save(update_fields=["status", "provider_status", "verification_payload", "verified_at", "held_at", "failure_reason", "provider_transaction_id", "updated_at"])
+        # The receipt outbox row is committed atomically with this provider-verified
+        # payment. It never runs for checkout initialisation, redirects or pending states.
+        from .receipt_email import create_escrow_payment_receipt
+        create_escrow_payment_receipt(payment)
         PaymentBankTransfer.objects.filter(payment=payment).exclude(
             status=PaymentBankTransfer.Status.PAID
         ).update(status=PaymentBankTransfer.Status.PAID, updated_at=timezone.now())

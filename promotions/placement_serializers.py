@@ -22,6 +22,7 @@ class MarketPickPublicSerializer(serializers.ModelSerializer):
     average_rating = serializers.DecimalField(source="artisan.average_rating", max_digits=3, decimal_places=2, read_only=True)
     review_count = serializers.IntegerField(source="artisan.review_count", read_only=True)
     completed_booking_count = serializers.IntegerField(source="artisan.completed_booking_count", read_only=True)
+    completed_services_count = serializers.IntegerField(source="artisan.completed_booking_count", read_only=True)
     main_service = serializers.SerializerMethodField()
     services = serializers.SerializerMethodField()
     artisan_url = serializers.SerializerMethodField()
@@ -31,7 +32,7 @@ class MarketPickPublicSerializer(serializers.ModelSerializer):
         model = ArtisanMarketPick
         fields = [
             "id", "artisan_id", "name", "business_name", "description", "profile_photo_url",
-            "average_rating", "review_count", "completed_booking_count", "main_service", "services",
+            "average_rating", "review_count", "completed_booking_count", "completed_services_count", "main_service", "services",
             "artisan_url", "position", "placement_type",
         ]
         read_only_fields = fields
@@ -86,6 +87,7 @@ class MarketPickCandidateSerializer(serializers.Serializer):
     average_rating = serializers.DecimalField(max_digits=3, decimal_places=2, read_only=True)
     review_count = serializers.IntegerField(read_only=True)
     completed_booking_count = serializers.IntegerField(read_only=True)
+    completed_services_count = serializers.IntegerField(source="completed_booking_count", read_only=True)
     has_portfolio = serializers.SerializerMethodField()
 
     def get_name(self, obj) -> str:
@@ -113,6 +115,7 @@ class MarketPickManagementSerializer(serializers.ModelSerializer):
     average_rating = serializers.DecimalField(source="artisan.average_rating", max_digits=3, decimal_places=2, read_only=True)
     review_count = serializers.IntegerField(source="artisan_review_count", read_only=True)
     completed_booking_count = serializers.IntegerField(source="artisan_completed_booking_count", read_only=True)
+    completed_services_count = serializers.IntegerField(source="artisan_completed_booking_count", read_only=True)
     has_portfolio = serializers.SerializerMethodField()
     currently_eligible = serializers.BooleanField(read_only=True, default=False)
 
@@ -120,7 +123,7 @@ class MarketPickManagementSerializer(serializers.ModelSerializer):
         model = ArtisanMarketPick
         fields = [
             "id", "artisan_id", "name", "business_name", "main_service", "position", "selection_note",
-            "is_active", "selected_at", "average_rating", "review_count", "completed_booking_count", "has_portfolio", "currently_eligible",
+            "is_active", "selected_at", "average_rating", "review_count", "completed_booking_count", "completed_services_count", "has_portfolio", "currently_eligible",
         ]
         read_only_fields = fields
 

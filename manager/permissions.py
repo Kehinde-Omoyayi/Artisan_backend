@@ -49,6 +49,8 @@ PERMISSIONS = {
     # Support and risk
     "support.view": ("View support cases", "Support"),
     "support.manage": ("Assign, respond to and resolve cases", "Support"),
+    "reviews.view": ("View customer reviews and artisan quality insights", "Artisan quality"),
+    "reviews.manage": ("Manage review follow-ups and private improvement notes", "Artisan quality"),
     "dispute.view": ("View disputes", "Support"),
     "dispute.manage": ("Manage disputes and evidence", "Support"),
     "risk.view": ("View risk signals", "Risk"),
@@ -113,7 +115,7 @@ SYSTEM_ROLES = {
         "permissions": [
             "analytics.view", "analytics.financial", "analytics.customer", "analytics.artisan",
             "analytics.snapshot", "config.view", "config.operational", "customer.view", "customer.manage",
-            "artisan.view", "support.view", "support.manage", "dispute.view", "dispute.manage",
+            "artisan.view", "support.view", "support.manage", "reviews.view", "reviews.manage", "dispute.view", "dispute.manage",
             "risk.view", "audit.view", "export.data", "campaign.view",
         ],
     },

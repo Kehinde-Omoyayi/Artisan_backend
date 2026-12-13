@@ -139,6 +139,27 @@ class ArtisanEarningsSummaryAPITests(TestCase):
         self.assertTrue(all(row["payment_id"] and row["artisan_net_kobo"] > 0 for row in rows))
         self.assertEqual(sum(row["payout_status"] == "PAID" for row in rows), 3)
 
+    def test_booking_settlement_history_has_its_own_offset(self):
+        for index in range(5):
+            self._create_release(
+                artisan=self.artisan,
+                amount_kobo=10_000 + index,
+                status=EscrowRelease.Status.PENDING,
+            )
+
+        response = self.api.get(
+            reverse("artisan-earnings-summary"),
+            {"limit": 2, "bookings_offset": 2},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["bookings"]), 2)
+        self.assertEqual(response.data["next_bookings_offset"], 4)
+        self.assertNotEqual(
+            response.data["bookings"][0]["booking_id"],
+            response.data["bookings"][1]["booking_id"],
+        )
+
     def test_customer_without_artisan_profile_cannot_read_earnings_summary(self):
         self.api.force_authenticate(self.customer_user)
 

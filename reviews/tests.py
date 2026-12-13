@@ -280,3 +280,56 @@ class MandatoryReviewLifecycleTests(ReviewRulesTests):
         response = client.get("/api/v1/support/platform-feedback/")
         self.assertEqual(response.status_code, 200, response.data)
         self.assertIn("Feedback visible to Support.", [row["note"] for row in response.data])
+
+
+class ManagerReviewWorkflowTests(ReviewRulesTests):
+    def setUp(self):
+        super().setUp()
+        from rest_framework.test import APIClient
+        self.review = Review.objects.create(
+            booking=self.booking, customer=self.user, artisan=self.artisan,
+            rating=4, comment="The work was good, communication could improve.",
+        )
+        self.manager = CustomUser.objects.create_superuser(
+            email="manager@example.com", first_name="Manager", last_name="Account",
+            password="StrongPassword123!",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.manager)
+
+    def test_manager_inbox_returns_real_reviews_without_customer_contact_details(self):
+        response = self.client.get("/api/v1/manager/reviews/")
+        self.assertEqual(response.status_code, 200, response.data)
+        row = response.data["results"][0]
+        self.assertEqual(row["id"], self.review.pk)
+        self.assertEqual(row["comment"], self.review.comment)
+        self.assertNotIn("customer_email", row)
+        self.assertNotIn("phone_number", row)
+        self.assertEqual(row["customer_label"], "C.U.")
+        self.assertTrue(row["is_unreviewed"])
+
+    def test_manager_private_notes_do_not_modify_customer_review(self):
+        from reviews.models import ReviewManagement
+        response = self.client.patch(
+            f"/api/v1/manager/reviews/{self.review.pk}/",
+            {
+                "status": "IMPROVEMENT_REQUIRED",
+                "internal_notes": "Discuss response-time expectations with the artisan.",
+                "improvement_suggestion": "Provide clearer arrival-time updates.",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.review.refresh_from_db()
+        self.assertEqual(self.review.comment, "The work was good, communication could improve.")
+        self.assertEqual(self.review.rating, 4)
+        workflow = ReviewManagement.objects.get(review=self.review)
+        self.assertEqual(workflow.internal_notes, "Discuss response-time expectations with the artisan.")
+        self.assertEqual(workflow.status, ReviewManagement.Status.IMPROVEMENT_REQUIRED)
+
+    def test_customer_cannot_open_manager_review_inbox(self):
+        from rest_framework.test import APIClient
+        customer_client = APIClient()
+        customer_client.force_authenticate(user=self.user)
+        response = customer_client.get("/api/v1/manager/reviews/")
+        self.assertIn(response.status_code, (403, 404))

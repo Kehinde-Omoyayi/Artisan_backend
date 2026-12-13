@@ -11,4 +11,5 @@ urlpatterns = [
         name="catalogue-geography-country",
     ),
     path("institutions/", views.InstitutionList.as_view(), name="catalogue-institutions"),
+    path("areas/", views.areas_search, name="catalogue-areas-search"),
 ]

@@ -311,6 +311,48 @@ class PromotionInventory(models.Model):
         return f"{self.get_promotion_type_display()} · {self.target_label}"
 
 
+class PromotionInventoryTypeConfig(models.Model):
+    """Default capacity applied independently to every canonical target of a type."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    promotion_type = models.CharField(max_length=20, choices=PromotionApplication.PromotionType.choices, unique=True)
+    capacity_per_target = models.PositiveIntegerField(default=20)
+    is_active = models.BooleanField(default=True)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="promotion_inventory_configs_updated")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["promotion_type"]
+        constraints = [models.CheckConstraint(condition=Q(promotion_type__in=["INSTITUTION", "AREA", "STATE"]), name="promo_inv_type_ck")]
+
+
+class PromotionTargetPriceOverride(models.Model):
+    """A price override for exactly one canonical paid-promotion target."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    promotion_type = models.CharField(max_length=20, choices=PromotionApplication.PromotionType.choices)
+    target_key = models.CharField(max_length=320, unique=True)
+    institution = models.ForeignKey("home.Institution", on_delete=models.PROTECT, null=True, blank=True, related_name="promotion_price_overrides")
+    area_location = models.ForeignKey("home.Locations", on_delete=models.PROTECT, null=True, blank=True, related_name="promotion_price_overrides")
+    state_country = models.CharField(max_length=100, blank=True, default="")
+    state_name = models.CharField(max_length=100, blank=True, default="")
+    price_kobo = models.PositiveBigIntegerField()
+    currency = models.CharField(max_length=3, default="NGN")
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="promotion_target_prices_updated")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["promotion_type", "target_key"]
+        constraints = [
+            models.CheckConstraint(condition=Q(currency="NGN"), name="promo_price_ngn_ck"),
+            models.CheckConstraint(condition=(
+                Q(promotion_type="INSTITUTION", institution__isnull=False, area_location__isnull=True, state_country="", state_name="")
+                | Q(promotion_type="AREA", institution__isnull=True, area_location__isnull=False, state_country="", state_name="")
+                | (Q(promotion_type="STATE", institution__isnull=True, area_location__isnull=True) & ~Q(state_country="") & ~Q(state_name=""))
+            ), name="promo_price_target_ck"),
+        ]
+
+
 class PromotionCampaign(models.Model):
     class Status(models.TextChoices):
         PENDING_PAYMENT = "PENDING_PAYMENT", "Awaiting payment"
@@ -507,6 +549,18 @@ class PromotionPayment(models.Model):
     verified_at = models.DateTimeField(null=True, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     failure_reason = models.TextField(blank=True, default="")
+    # Durable checkout dispatch diagnostics. These fields distinguish an API
+    # request, broker publication, worker receipt and completed initialization.
+    initialization_task_id = models.CharField(max_length=255, blank=True, default="")
+    initialization_dispatch_attempts = models.PositiveSmallIntegerField(default=0)
+    initialization_dispatch_started_at = models.DateTimeField(null=True, blank=True)
+    initialization_dispatched_at = models.DateTimeField(null=True, blank=True)
+    initialization_dispatch_error = models.TextField(blank=True, default="")
+    # Existing pre-tracking payments must be checked against the provider by
+    # their original reference before another initialization POST is attempted.
+    initialization_reconciliation_required = models.BooleanField(default=False)
+    initialization_worker_received_at = models.DateTimeField(null=True, blank=True)
+    initialization_worker_finished_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

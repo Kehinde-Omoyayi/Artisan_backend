@@ -1,5 +1,10 @@
 from django.contrib import admin
 
 from .models import *
+from core.admin_registry import SafeProjectModelAdmin, register_missing_project_models
 
-admin.site.register(Review)
+admin.site.register(Review, SafeProjectModelAdmin)
+
+
+# Register all remaining concrete models owned by this application.
+register_missing_project_models("reviews")

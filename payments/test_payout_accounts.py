@@ -146,7 +146,7 @@ class PayoutAccountTests(TestCase):
                 HTTP_IDEMPOTENCY_KEY="payout-unsupported-bank-1",
             )
         self.assertEqual(response.status_code, 400, response.data)
-        self.assertIn("supported by Flutterwave", str(response.data))
+        self.assertIn("from the supported list", str(response.data))
         provider.assert_not_called()
 
     def test_provider_bank_directory_excludes_mobile_money_and_invalid_entries(self):

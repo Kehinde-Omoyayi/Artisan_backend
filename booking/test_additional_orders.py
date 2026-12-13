@@ -198,6 +198,38 @@ class AdditionalOrderWorkflowTests(TestCase):
         )
         self.assertEqual(response.status_code, 403)
 
+
+    def test_accepted_addon_uses_fee_and_commission_snapshots_after_manager_changes(self):
+        from manager.models import PlatformConfigVersion
+        from manager.services.config_engine import invalidate_cache
+
+        order = self.create_addon("12000.00", "Replace the worn valve")
+        self.approve_addon(order)
+        accepted = order.accepted_offer
+        self.assertEqual(accepted.customer_fee_kobo, 15_000)
+        self.assertEqual(Decimal(str(accepted.commission_rate)), Decimal("0.1000"))
+
+        changed_at = timezone.now()
+        PlatformConfigVersion.objects.create(
+            key="fees.customer_fee_kobo", version=1, value=50_000,
+            value_type="int", effective_from=changed_at,
+            note="Simulate a later manager customer-fee change",
+        )
+        PlatformConfigVersion.objects.create(
+            key="fees.commission_rate", version=1, value="0.2000",
+            value_type="decimal", effective_from=changed_at,
+            note="Simulate a later manager commission change",
+        )
+        invalidate_cache()
+
+        payment = prepare_additional_order_payment(order=order, user=self.customer_user)
+        self.assertEqual(payment.service_amount_kobo, 1_200_000)
+        self.assertEqual(payment.customer_fee_kobo, 15_000)
+        self.assertEqual(payment.total_amount_kobo, 1_215_000)
+        self.assertEqual(Decimal(str(payment.commission_rate)), Decimal("0.1000"))
+        self.assertEqual(payment.platform_commission_kobo, 120_000)
+        self.assertEqual(payment.artisan_payout_kobo, 1_080_000)
+
     def test_completion_waits_for_provider_confirmed_addon_payment_and_releases_each_payment(self):
         order = self.create_addon("12000.00", "Replace the worn valve")
         self.approve_addon(order)

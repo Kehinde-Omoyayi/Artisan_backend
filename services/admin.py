@@ -1,6 +1,7 @@
 from django.contrib import admin, messages
 
 from .models import *
+from core.admin_registry import SafeProjectModelAdmin, register_missing_project_models
 from .verification import mark_identity_verified_for_admin
 
 
@@ -26,7 +27,8 @@ class ArtisanVerificationAdmin(admin.ModelAdmin):
     ]
     list_filter = ["verification_status", "verification_tier"]
     search_fields = ["artisan__user__email", "artisan__business_name"]
-    readonly_fields = ["verified_identity_name_encrypted", "created_at", "updated_at"]
+    exclude = ("verified_identity_name_encrypted",)
+    readonly_fields = ["created_at", "updated_at"]
     actions = ["approve_identity_verification"]
 
     @admin.display(boolean=True, description="Identity name stored")
@@ -62,4 +64,8 @@ class ArtisanVerificationAdmin(admin.ModelAdmin):
             )
 
 
-admin.site.register(ServiceRequest)
+admin.site.register(ServiceRequest, SafeProjectModelAdmin)
+
+
+# Register all remaining concrete models owned by this application.
+register_missing_project_models("services")

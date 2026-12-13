@@ -2,6 +2,9 @@ from django.urls import path
 
 from .views import (
     SupportAccessGrantAuditView,
+    SupportMarketingCampaignListCreateView,
+    SupportMarketingCampaignEstimateView,
+    SupportMarketingCampaignActionView,
     SupportAccessRequestView,
     SupportAccessVerifyView,
     SupportCapabilitiesView,
@@ -31,6 +34,9 @@ from .views import (
 
 
 urlpatterns = [
+    path("marketing-campaigns/", SupportMarketingCampaignListCreateView.as_view(), name="support-marketing-campaigns"),
+    path("marketing-campaigns/estimate/", SupportMarketingCampaignEstimateView.as_view(), name="support-marketing-campaign-estimate"),
+    path("marketing-campaigns/<uuid:campaign_id>/<str:action>/", SupportMarketingCampaignActionView.as_view(), name="support-marketing-campaign-action"),
     # Operator context and support cases
     path("capabilities/", SupportCapabilitiesView.as_view(), name="support-capabilities"),
     path("platform-feedback/", SupportPlatformFeedbackListView.as_view(), name="support-platform-feedback"),

@@ -317,8 +317,8 @@ def assign_support_case(*, case, staff_user):
 
 
 @transaction.atomic
-def claim_support_case(*, case, staff_user):
-    if not user_has_support_role(
+def claim_support_case(*, case, staff_user, manager_authorized=False):
+    if not manager_authorized and not user_has_support_role(
         staff_user,
         {SUPPORT_AGENT, SUPPORT_SUPERVISOR, SUPPORT_ADMIN},
     ):
@@ -355,8 +355,8 @@ def claim_support_case(*, case, staff_user):
 
 
 @transaction.atomic
-def add_case_note(*, case, staff_user, note):
-    if not user_has_support_role(staff_user):
+def add_case_note(*, case, staff_user, note, manager_authorized=False):
+    if not manager_authorized and not user_has_support_role(staff_user):
         raise ValueError("Customer-care access is required.")
 
     if case.status == SupportCase.Status.CLOSED:
@@ -377,7 +377,7 @@ def add_case_note(*, case, staff_user, note):
 
 
 @transaction.atomic
-def send_case_message(*, case, sender, message):
+def send_case_message(*, case, sender, message, manager_authorized=False):
     """Record a public support-thread message and notify the receiving side."""
     message = str(message or "").strip()
     if len(message) < 2 or len(message) > 5000:
@@ -385,7 +385,7 @@ def send_case_message(*, case, sender, message):
     if case.status in {SupportCase.Status.RESOLVED, SupportCase.Status.CLOSED}:
         raise ValueError("This support case is resolved or closed and cannot receive new messages.")
 
-    sender_is_support = user_has_support_role(sender)
+    sender_is_support = manager_authorized or user_has_support_role(sender)
     if sender_is_support:
         sender_role = "SUPPORT"
     elif case.booking_id and case.booking.customer.user_id == sender.id:
@@ -536,6 +536,15 @@ def _apply_dispute_transaction_resolution(*, case, booking, payments, resolution
         changed_by_user=staff_user,
         notes=f"Support case {case.reference} resolved with outcome {resolution_code}.",
     )
+    if target_status == Booking.Status.CANCELLED:
+        from risk.services import record_booking_cancellation_history
+
+        record_booking_cancellation_history(
+            booking=booking,
+            reason_code="ADMIN_CANCELLED",
+            reason_text=f"Support case {case.reference} resolved with a verified refund.",
+            initiated_by="ADMIN",
+        )
     return target_status
 
 
@@ -546,8 +555,9 @@ def resolve_support_case(
     staff_user,
     resolution_code,
     resolution_note,
+    manager_authorized=False,
 ):
-    if not user_has_support_role(
+    if not manager_authorized and not user_has_support_role(
         staff_user,
         {SUPPORT_SUPERVISOR, SUPPORT_ADMIN},
     ):
@@ -665,8 +675,8 @@ def resolve_support_case(
     return case
 
 @transaction.atomic
-def close_support_case(*, case, staff_user):
-    if not user_has_support_role(
+def close_support_case(*, case, staff_user, manager_authorized=False):
+    if not manager_authorized and not user_has_support_role(
         staff_user,
         {SUPPORT_SUPERVISOR, SUPPORT_ADMIN},
     ):

@@ -351,6 +351,14 @@ class OfferSerializer(serializers.ModelSerializer):
         ).exists()
 
     summary = serializers.SerializerMethodField()
+    customer_total_amount = serializers.SerializerMethodField()
+
+    def get_customer_total_amount(self, obj):
+        if obj.customer_fee_kobo is None:
+            return None
+        from decimal import Decimal
+        total = Decimal(obj.total_amount) + (Decimal(obj.customer_fee_kobo) / Decimal("100"))
+        return format(total.quantize(Decimal("0.01")), "f")
 
     def get_summary(self, obj) -> str:
         """Plain-language line replacing the removed free-text scope field."""
@@ -380,6 +388,8 @@ class OfferSerializer(serializers.ModelSerializer):
             "commission_rate",
             "platform_commission_kobo",
             "artisan_net_kobo",
+            "customer_fee_kobo",
+            "customer_total_amount",
             "materials_included",
             "summary",
             "notification_delivered",
@@ -401,6 +411,7 @@ class OfferSerializer(serializers.ModelSerializer):
             "id",
             "conversation",
             "status",
+            "customer_fee_kobo",
             "created_at",
             "updated_at",
             "can_edit",
@@ -838,7 +849,9 @@ class ConversationDetailSerializer(ConversationListSerializer):
             from manager.services.fees import policy
             from manager.services.fees import commission_rate_for
             category = getattr(getattr(obj, "service_request", None), "category", None)
-            return str(commission_rate_for(policy(), getattr(category, "slug", None)))
+            return str(commission_rate_for(
+                policy(), getattr(category, "pricing_id", None), getattr(category, "pk", None)
+            ))
         except Exception:
             # UI may still render historical conversation data; all financial
             # writes fail closed in the domain service if configuration is unavailable.

@@ -1,6 +1,8 @@
 from django.urls import path
 
 from manager import views
+from reviews.manager_views import ManagerReviewDetailView, ManagerReviewListView
+from support.manager_views import ManagerComplaintActionView, ManagerComplaintDetailView, ManagerComplaintListView, ManagerComplaintReadView
 
 app_name = "manager"
 
@@ -12,6 +14,14 @@ urlpatterns = [
     path("auth/step-up/", views.StepUpView.as_view(), name="step-up"),
     path("auth/step-up/challenge/", views.StepUpChallengeView.as_view(), name="step-up-challenge"),
     path("sessions/<uuid:session_id>/revoke/", views.ManagerSessionRevokeView.as_view(), name="session-revoke"),
+
+    # Customer review management (separate from support cases).
+    path("reviews/", ManagerReviewListView.as_view(), name="reviews"),
+    path("reviews/<int:review_id>/", ManagerReviewDetailView.as_view(), name="review-detail"),
+    path("complaints/", ManagerComplaintListView.as_view(), name="complaints"),
+    path("complaints/<int:case_id>/", ManagerComplaintDetailView.as_view(), name="complaint-detail"),
+    path("complaints/<int:case_id>/read/", ManagerComplaintReadView.as_view(), name="complaint-read"),
+    path("complaints/<int:case_id>/actions/", ManagerComplaintActionView.as_view(), name="complaint-action"),
 
     # Analytics departments
     # Note: /api/v1/manager/overview/ is the legacy dashboard contract served by

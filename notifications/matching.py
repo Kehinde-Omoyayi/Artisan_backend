@@ -1,12 +1,17 @@
 from django.db.models import Q, Exists, OuterRef
 
 from home.models import ArtisanService
+from profiles.performance import annotate_artisan_booking_performance
 
 def get_matching_artisans(service_request):
     from services.models import ArtisanRequestDismissal
     hidden = ArtisanRequestDismissal.objects.filter(request=service_request, artisan_id=OuterRef('artisan_id'))
+    matching_services = annotate_artisan_booking_performance(
+        ArtisanService.objects,
+        artisan_lookup="artisan_id",
+    )
     return (
-        ArtisanService.objects
+        matching_services
         .filter(
             service__category_id=service_request.category_id,
             service__is_active=True,
@@ -21,6 +26,6 @@ def get_matching_artisans(service_request):
         )
         .filter(~Exists(hidden))
         .select_related("artisan__user")
-        .order_by("-artisan__average_rating", "-artisan__completion_rate")
+        .order_by("-artisan__average_rating", "-performance_completion_rate")
         .distinct()
     )

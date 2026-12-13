@@ -306,6 +306,9 @@ class Offer(models.Model):
     commission_rate = models.DecimalField(max_digits=5, decimal_places=4, null=True, blank=True, editable=False)
     platform_commission_kobo = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
     artisan_net_kobo = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
+    # Customer fee is quoted with the offer and frozen when it is accepted.
+    # Null is retained for historical offers that predate this snapshot contract.
+    customer_fee_kobo = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
     # "Materials included in this price": the itemised materials are supplied
     # from within the labour price, so the materials subtotal is recorded for
     # disclosure but never added again to the payable total.
@@ -419,6 +422,7 @@ class Offer(models.Model):
         "commission_rate",
         "platform_commission_kobo",
         "artisan_net_kobo",
+        "customer_fee_kobo",
         "labour_amount",
         "materials_amount",
         "total_amount",

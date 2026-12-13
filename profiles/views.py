@@ -71,7 +71,8 @@ class ArtisanProfileView(APIView):
         description=(
             "Returns the authenticated artisan's complete profile, "
             "including personal details, contact information, profile photo, "
-            "business information, experience, location, ratings, and status."
+            "business information, experience, location, ratings, booking performance, "
+            "and the lifetime completed-services count."
         ),
         responses={
             200: OpenApiResponse(
@@ -96,6 +97,7 @@ class ArtisanProfileView(APIView):
                             "average_rating": "4.50",
                             "completion_rate": 95.0,
                             "cancellation_rate": 2.0,
+                            "completed_services_count": 12,
                             "profile_status": "ACTIVE",
                         },
                         response_only=True,
@@ -210,6 +212,7 @@ class ArtisanProfileView(APIView):
                             "average_rating": "4.50",
                             "completion_rate": 95.0,
                             "cancellation_rate": 2.0,
+                            "completed_services_count": 12,
                             "profile_status": "ACTIVE",
                         },
                         response_only=True,

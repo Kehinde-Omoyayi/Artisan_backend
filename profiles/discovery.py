@@ -16,9 +16,11 @@ from rest_framework.response import Response
 
 from home.models import ArtisanProfile, ArtisanService, Institution
 from services.serializers import ArtisanServiceSerializer
+from services.geography import world_geography
 from support.permissions import SupportRolePermission
 
 from .discovery_cache import DISCOVERY_CACHE_TTL, discovery_cache_key
+from .performance import annotate_artisan_booking_performance
 from .serializers import (
     ArtisanDiscoveryDetailSerializer,
     ArtisanDiscoverySerializer,
@@ -31,6 +33,20 @@ logger = logging.getLogger(__name__)
 class ArtisanDiscoveryPagination(LimitOffsetPagination):
     default_limit = 20
     max_limit = 60
+
+
+class ArtisanDiscoveryOrderingFilter(OrderingFilter):
+    """Preserve ``ordering=completion_rate`` while using the live computed rate."""
+
+    def get_ordering(self, request, queryset, view):
+        ordering = super().get_ordering(request, queryset, view)
+        if not ordering:
+            return ordering
+        return [
+            ("-" if item.startswith("-") else "")
+            + ("performance_completion_rate" if item.lstrip("-") == "completion_rate" else item.lstrip("-"))
+            for item in ordering
+        ]
 
 
 def _text_param(params, name, max_length):
@@ -59,6 +75,34 @@ def _uuid_param(params, name):
         raise ValidationError({name: "Select a valid catalogue record."}) from None
 
 
+def _institution_param(params, name):
+    """Resolve an institution by its stable catalogue source ID.
+
+    The public catalogue uses source IDs, which are not guaranteed to be UUIDs.
+    Continue accepting a UUID primary key for older shared links, but never assume
+    that a valid catalogue identifier is a database primary key.
+    """
+    raw = _text_param(params, name, 100)
+    if not raw:
+        return None
+
+    lookup = Q(source_id__iexact=raw)
+    try:
+        lookup |= Q(pk=UUID(raw))
+    except (TypeError, ValueError, AttributeError):
+        pass
+
+    institution = (
+        Institution.objects.select_related("location")
+        .filter(is_active=True)
+        .filter(lookup)
+        .first()
+    )
+    if institution is None:
+        raise ValidationError({name: "Select an active institution from the catalogue."})
+    return institution
+
+
 def _rating_param(params, name):
     raw = str(params.get(name) or "").strip()
     if not raw:
@@ -72,7 +116,86 @@ def _rating_param(params, name):
     return value
 
 
-def _service_filter_queryset(params, institution, *, available_anywhere):
+def _canonical_geography_filters(params):
+    """Validate and canonicalize public discovery geography query values.
+
+    The picker and the API share ``services.data/world-geography.json``. Profile
+    base locations are text snapshots, while service coverage points to the
+    marketplace ``Locations`` table; exact, canonical comparisons keep those
+    two paths consistent and prevent substring matches such as Niger/Nigeria.
+
+    State-only and area-only API filters remain supported where the selected
+    label exists in the canonical catalogue. The browser adds the known parent
+    country/state when a state/area is chosen from the global picker.
+    """
+    raw_country = _text_param(params, "country", 100)
+    raw_state = _text_param(params, "state", 100)
+    raw_area = _text_param(params, "area", 150)
+    if not (raw_country or raw_state or raw_area):
+        return {"country": "", "state": "", "area": ""}
+
+    geography = world_geography()
+    country_lookup = {str(name).casefold(): name for name in geography}
+
+    country = ""
+    if raw_country:
+        country = country_lookup.get(raw_country.casefold(), "")
+        if not country:
+            raise ValidationError({"country": "Select a country from the geographical catalogue."})
+
+    state_matches = []
+    if raw_state:
+        for candidate_country, states in geography.items():
+            if country and candidate_country != country:
+                continue
+            for candidate_state in states:
+                if str(candidate_state).casefold() == raw_state.casefold():
+                    state_matches.append((candidate_country, candidate_state))
+        if not state_matches:
+            detail = (
+                "Select a state or region belonging to the selected country."
+                if country
+                else "Select a state or region from the geographical catalogue."
+            )
+            raise ValidationError({"state": detail})
+
+    state = state_matches[0][1] if state_matches else ""
+    area = ""
+    if raw_area:
+        if country:
+            candidate_pairs = [
+                (country, state) for state in (
+                    [state] if state else list(geography.get(country, {}))
+                )
+            ]
+        elif state_matches:
+            # A state label can occur in more than one country. When the country
+            # is omitted, validate the locality against every canonical instance
+            # of that state rather than whichever country happens to sort first.
+            candidate_pairs = state_matches
+        else:
+            candidate_pairs = [
+                (candidate_country, candidate_state)
+                for candidate_country, states in geography.items()
+                for candidate_state in states
+            ]
+
+        for candidate_country, candidate_state in candidate_pairs:
+            areas = geography.get(candidate_country, {}).get(candidate_state, [])
+            match = next(
+                (item for item in areas if str(item).casefold() == raw_area.casefold()),
+                None,
+            )
+            if match is not None:
+                area = match
+                break
+        if not area:
+            detail = "Select an area or locality belonging to the selected geographical location."
+            raise ValidationError({"area": detail})
+    return {"country": country, "state": state, "area": area}
+
+
+def _service_filter_queryset(params, institution, *, available_anywhere, geography=None):
     """Return service rows matching catalogue and service-availability filters."""
     rows = ArtisanService.objects.filter(service__is_active=True)
 
@@ -98,20 +221,21 @@ def _service_filter_queryset(params, institution, *, available_anywhere):
     if legacy_location_id:
         rows = rows.filter(location_id=legacy_location_id)
 
-    country = _text_param(params, "country", 100)
-    state = _text_param(params, "state", 100)
-    area = _text_param(params, "area", 150)
+    geography = geography if geography is not None else _canonical_geography_filters(params)
+    country = geography["country"]
+    state = geography["state"]
+    area = geography["area"]
     has_location_filter = bool(country or state or area or institution)
 
     # A NULL service location is the established API contract for an offering
     # available anywhere; it is not the artisan's registered/physical location.
     local_match = Q(location__isnull=False)
     if country:
-        local_match &= Q(location__country__icontains=country)
+        local_match &= Q(location__country__iexact=country)
     if state:
-        local_match &= Q(location__state__icontains=state)
+        local_match &= Q(location__state__iexact=state)
     if area:
-        local_match &= Q(location__area__icontains=area)
+        local_match &= Q(location__area__iexact=area)
     if institution:
         local_match &= Q(location_id=institution.location_id)
 
@@ -147,11 +271,11 @@ def _registered_base_q(country, state, area):
     """
     query = Q()
     if country:
-        query &= Q(country__icontains=country)
+        query &= Q(country__iexact=country)
     if state:
-        query &= Q(state__icontains=state)
+        query &= Q(state__iexact=state)
     if area:
-        query &= Q(area__icontains=area)
+        query &= Q(area__iexact=area)
     return query
 
 
@@ -160,7 +284,7 @@ def _public_queryset():
         artisan_id=OuterRef("pk"),
         service__is_active=True,
     ).filter(Q(location__isnull=True) | Q(available_anywhere=True))
-    return (
+    queryset = (
         ArtisanProfile.objects
         .select_related("user", "verification")
         .filter(
@@ -170,9 +294,10 @@ def _public_queryset():
         )
         .annotate(
             available_anywhere=Exists(anywhere_offer),
-            review_count=Count("reviews_received"),
+            review_count=Count("reviews_received", distinct=True),
         )
     )
+    return annotate_artisan_booking_performance(queryset)
 
 
 def _search_terms(search):
@@ -221,16 +346,18 @@ def _service_search_q(search):
         operation_id="artisan_discovery_list",
         description=(
             "Returns eligible public artisans with server-side search, service and "
-            "service-location filters, stable institution IDs, ordering and bounded pagination."
+            "canonical country/state/area filters against registered bases and service coverage, "
+            "stable institution IDs, lifetime completed-services counts, ordering "
+            "and bounded pagination."
         ),
         parameters=[
             OpenApiParameter("q", str, OpenApiParameter.QUERY, description="Search artisan names, business names, services and service locations."),
             OpenApiParameter("category_name", str, OpenApiParameter.QUERY),
             OpenApiParameter("service_name", str, OpenApiParameter.QUERY),
-            OpenApiParameter("country", str, OpenApiParameter.QUERY, description="Restrict to artisans registered in or explicitly serving this country/place."),
-            OpenApiParameter("state", str, OpenApiParameter.QUERY),
-            OpenApiParameter("area", str, OpenApiParameter.QUERY),
-            OpenApiParameter("institution_id", str, OpenApiParameter.QUERY, description="UUID from the active institution catalogue."),
+            OpenApiParameter("country", str, OpenApiParameter.QUERY, description="Canonical country name from the shared geography catalogue; restricts results to the artisan's registered base or explicit service coverage."),
+            OpenApiParameter("state", str, OpenApiParameter.QUERY, description="Canonical state or administrative-region label; without country the exact label is matched across countries."),
+            OpenApiParameter("area", str, OpenApiParameter.QUERY, description="Canonical locality label; combine with country/state to scope repeated locality names."),
+            OpenApiParameter("institution_id", str, OpenApiParameter.QUERY, description="Stable source ID from the active institution catalogue (legacy UUID primary keys are also accepted)."),
             OpenApiParameter("available_anywhere", str, OpenApiParameter.QUERY, description="true for anywhere offers; false for location-specific offers."),
         ],
         responses={
@@ -243,9 +370,9 @@ class ArtisanDiscoveryListView(generics.ListAPIView):
     serializer_class = ArtisanDiscoverySerializer
     permission_classes = [AllowAny]
     pagination_class = ArtisanDiscoveryPagination
-    filter_backends = [OrderingFilter]
+    filter_backends = [ArtisanDiscoveryOrderingFilter]
     ordering_fields = ["average_rating", "completion_rate", "years_experience", "created_at"]
-    ordering = ["-average_rating", "-completion_rate", "id"]
+    ordering = ["-average_rating", "-performance_completion_rate", "id"]
     is_discovery_list = True
 
     def list(self, request, *args, **kwargs):
@@ -274,22 +401,14 @@ class ArtisanDiscoveryListView(generics.ListAPIView):
         params = self.request.query_params
         available_anywhere = _boolean_param(params, "available_anywhere")
 
-        institution_id = _uuid_param(params, "institution_id")
-        institution = None
-        if institution_id:
-            institution = (
-                Institution.objects
-                .select_related("location")
-                .filter(pk=institution_id, is_active=True)
-                .first()
-            )
-            if institution is None:
-                raise ValidationError({"institution_id": "Select an active institution from the catalogue."})
+        institution = _institution_param(params, "institution_id")
+        geography_filters = _canonical_geography_filters(params)
 
         service_rows = _service_filter_queryset(
             params,
             institution,
             available_anywhere=available_anywhere,
+            geography=geography_filters,
         ).order_by("service__name", "pk")
         catalogue_filter = any(
             _text_param(params, name, limit)
@@ -298,13 +417,12 @@ class ArtisanDiscoveryListView(generics.ListAPIView):
                 ("service_name", 150),
                 ("artisan_services__service", 32),
                 ("artisan_services__service__category", 100),
-                ("artisan_services__location", 64),
             )
         )
 
-        filter_country = _text_param(params, "country", 100)
-        filter_state = _text_param(params, "state", 100)
-        filter_area = _text_param(params, "area", 150)
+        filter_country = geography_filters["country"]
+        filter_state = geography_filters["state"]
+        filter_area = geography_filters["area"]
         has_location_filter = bool(filter_country or filter_state or filter_area or institution)
 
         has_service_filter = catalogue_filter or has_location_filter or available_anywhere is not None
@@ -319,13 +437,33 @@ class ArtisanDiscoveryListView(generics.ListAPIView):
         if has_service_filter:
             covers_filter = Exists(service_rows.filter(artisan_id=OuterRef("pk")))
             if has_location_filter:
-                # A location filter matches the artisan's registered base *or* their
-                # service coverage. Institutions have no profile field, so an
-                # institution filter still relies on coverage alone.
+                # Location can match either an artisan's registered base or an
+                # explicitly covered service location. When a category/service is
+                # also selected, the registered-base path must still prove that
+                # the artisan offers that catalogue service; otherwise choosing a
+                # location plus a category accidentally returns every artisan
+                # registered in that place, regardless of what they offer.
                 if filter_country or filter_state or filter_area:
                     base_match = _registered_base_q(filter_country, filter_state, filter_area)
-                    queryset = queryset.filter(base_match | covers_filter)
+                    if catalogue_filter:
+                        catalogue_params = params.copy() if hasattr(params, "copy") else dict(params)
+                        for key in ("country", "state", "area", "institution_id", "artisan_services__location"):
+                            catalogue_params.pop(key, None)
+                        catalogue_rows = _service_filter_queryset(
+                            catalogue_params, None, available_anywhere=available_anywhere,
+                            geography={"country": "", "state": "", "area": ""},
+                        )
+                        base_has_catalogue_service = Exists(
+                            catalogue_rows.filter(artisan_id=OuterRef("pk"))
+                        )
+                        queryset = queryset.filter(
+                            covers_filter | (base_match & base_has_catalogue_service)
+                        )
+                    else:
+                        queryset = queryset.filter(base_match | covers_filter)
                 else:
+                    # Institution filters have no corresponding profile field and
+                    # therefore must match a service's saved institution location.
                     queryset = queryset.filter(covers_filter)
             else:
                 queryset = queryset.filter(covers_filter)
@@ -370,7 +508,9 @@ class ArtisanDiscoveryListView(generics.ListAPIView):
         operation_id="artisan_discovery_detail",
         description=(
             "Returns a full public artisan profile. Optional professional social and portfolio "
-            "links are exposed here only, never on discovery-list responses."
+            "links are exposed here only, never on discovery-list responses. "
+            "The response includes the same lifetime completed-services count "
+            "used by discovery cards and the authenticated artisan profile."
         ),
         responses={
             200: ArtisanDiscoveryDetailSerializer,

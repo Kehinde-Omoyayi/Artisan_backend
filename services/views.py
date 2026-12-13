@@ -1001,21 +1001,64 @@ class ArtisanMatchedServiceRequestListView(generics.ListAPIView):
         return filter_matched_requests(queryset, self.request.query_params)
 
 
+class ArtisanServiceRequestDiscoveryListView(generics.ListAPIView):
+    """Marketplace-wide open requests; response eligibility remains per artisan."""
+
+    serializer_class = ArtisanMatchedServiceRequestSerializer
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        tags=["Service Requests"],
+        operation_id="artisan_marketplace_service_request_discovery",
+        summary="Discover all open marketplace service requests as an artisan",
+        description=(
+            "Returns open service requests across the marketplace, independent of the "
+            "artisan's saved locations. Customer contact details are never included. "
+            "can_respond indicates whether the existing verified-service and location "
+            "rules permit this artisan to start the response conversation."
+        ),
+        responses={200: ArtisanMatchedServiceRequestSerializer(many=True)},
+    )
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return ServiceRequest.objects.none()
+        artisan = get_authenticated_artisan(self.request.user)
+        from .request_matching import marketplace_requests_for
+        from .request_filters import filter_matched_requests
+        queryset = marketplace_requests_for(artisan)
+        return filter_matched_requests(queryset, self.request.query_params)
+
+
+class ArtisanServiceRequestDiscoveryDetailView(generics.RetrieveAPIView):
+    """Privacy-safe detail for an open request discoverable by the artisan."""
+
+    serializer_class = ArtisanMatchedServiceRequestSerializer
+    permission_classes = [IsAuthenticated]
+    lookup_field = "pk"
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return ServiceRequest.objects.none()
+        artisan = get_authenticated_artisan(self.request.user)
+        from .request_matching import marketplace_requests_for
+        return marketplace_requests_for(artisan)
+
+
 class ArtisanRequestDismissView(APIView):
     permission_classes = [IsAuthenticated]
 
-    @extend_schema(tags=['Service Requests'], summary='Hide a matched request for this artisan only', request=None, responses={200: OpenApiResponse(description='Personal not-interested choice saved; customer request remains open.')})
+    @extend_schema(tags=["Service Requests"], summary="Hide a marketplace request for this artisan only", request=None, responses={200: OpenApiResponse(description="Personal not-interested choice saved; the customer request remains open for other artisans.")})
     def post(self, request, pk):
         from .models import ArtisanRequestDismissal
-        from .request_matching import matched_requests_for
+        from .request_matching import marketplace_requests_for
         from notifications.events import notify_request_not_interested
         artisan = get_authenticated_artisan(request.user)
         with transaction.atomic():
-            item = get_object_or_404(matched_requests_for(artisan, include_dismissed=True).select_for_update(of=('self',)), pk=pk)
+            item = get_object_or_404(marketplace_requests_for(artisan, include_dismissed=True).select_for_update(of=("self",)), pk=pk)
             dismissal, created = ArtisanRequestDismissal.objects.get_or_create(request=item, artisan=artisan)
             if created:
                 notify_request_not_interested(item, artisan)
-        return Response({'request_id': item.pk, 'hidden': True, 'detail': 'Hidden from your matches only. The request remains available to other eligible artisans.'}, status=status.HTTP_200_OK)
+        return Response({"request_id": item.pk, "hidden": True, "detail": "Hidden from your Find Requests view only. The customer request remains available to other artisans."}, status=status.HTTP_200_OK)
 
 
 @extend_schema_view(

@@ -580,6 +580,8 @@ class Institution(models.Model):
 
 class ServiceCategory(models.Model):
     name = models.CharField(primary_key=True, max_length=100, unique=True)
+    # Commission overrides use this immutable identifier, never the editable display name.
+    pricing_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
 
     def __str__(self):
         return self.name

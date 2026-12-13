@@ -216,9 +216,8 @@ def _normalize_money(value):
         raise ValidationError({"budget": "Budget must be a finite amount."})
     if amount < 0:
         raise ValidationError({"budget": "Budget cannot be negative."})
-    if int(amount * 100) > getattr(
-        settings, "MAX_SERVICE_AMOUNT_KOBO", 100_000_000_000
-    ):
+    from manager.services.fees import transaction_limit_kobo
+    if int(amount * 100) > transaction_limit_kobo():
         raise ValidationError(
             {"budget": "Budget exceeds the platform transaction limit."}
         )
@@ -1485,9 +1484,10 @@ def _validate_offer_common(
                 "total_amount": "Offer totals must be whole NGN amounts for the current Flutterwave payment integration."
             }
         )
-    if int(total * 100) > getattr(settings, "MAX_SERVICE_AMOUNT_KOBO", 100_000_000_000):
+    from manager.services.fees import transaction_limit_kobo
+    if int(total * 100) > transaction_limit_kobo():
         raise ValidationError(
-            {"total_amount": "Offer exceeds the platform transaction limit."}
+            {"total_amount": "Offer exceeds the current platform transaction limit."}
         )
     if payload.get("scheduled_start") in (None, ""):
         raise ValidationError({"scheduled_start": "This field is required."})
@@ -1596,18 +1596,23 @@ def _quote_financial_snapshot(total, conversation):
 
     try:
         category = getattr(getattr(conversation, "service_request", None), "category", None)
-        values = fee_quote(int((total * Decimal("100")).quantize(Decimal("1"))),
-                           category_slug=getattr(category, "slug", None))
+        values = fee_quote(
+            int((total * Decimal("100")).quantize(Decimal("1"))),
+            category_slug=getattr(category, "pricing_id", None),
+            legacy_category_key=getattr(category, "pk", None),
+        )
     except Exception as exc:
         raise ValidationError({"financial_terms": "Current platform commission settings are unavailable or invalid. The quotation was not saved; please retry or contact support."}) from exc
     net_kobo = int(values["artisan_payout_kobo"])
-    if net_kobo < 10_000:
+    from payments.payout_eligibility import minimum_kobo
+    if net_kobo < minimum_kobo():
         net_naira = Decimal(net_kobo) / Decimal("100")
         raise ValidationError({"financial_terms": f"Your service quotation must provide at least ₦100.00 in earnings after the platform commission. Current estimated net: ₦{net_naira:.2f}. Please adjust your service price before sending."})
     return {
         "commission_rate": values["commission_rate"],
         "platform_commission_kobo": values["platform_commission_kobo"],
         "artisan_net_kobo": net_kobo,
+        "customer_fee_kobo": values["customer_fee_kobo"],
     }
 
 
@@ -2199,8 +2204,8 @@ def accept_offer(*, conversation, user, offer_id):
         ).exists():
             raise ValidationError("This service request already has an active booking.")
         if (offer.commission_rate is None or offer.platform_commission_kobo is None
-                or offer.artisan_net_kobo is None):
-            raise ValidationError("This accepted quotation predates saved financial terms and needs finance reconciliation before payment. No new payment was created.")
+                or offer.artisan_net_kobo is None or offer.customer_fee_kobo is None):
+            raise ValidationError("This quotation is missing its accepted financial snapshot and needs finance reconciliation before booking. No payment was created.")
         from payments.payout_eligibility import minimum_kobo
         if offer.artisan_net_kobo < minimum_kobo():
             raise ValidationError("This quotation does not meet the per-booking minimum artisan net entitlement.")

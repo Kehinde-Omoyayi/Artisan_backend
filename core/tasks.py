@@ -27,6 +27,9 @@ def _dispatch(event):
     elif event.event_type == "media.scan":
         from conversations.signals_tasks import scan_conversation_attachment
         scan_conversation_attachment.delay(event.payload["attachment_id"])
+    elif event.event_type == "payment.receipt_email":
+        from payments.tasks import send_payment_receipt_email
+        send_payment_receipt_email.delay(event.payload["receipt_email_id"])
     else: raise RuntimeError(f"Unsupported outbox event type: {event.event_type}")
 
 @shared_task(bind=True, max_retries=8, retry_backoff=True, retry_backoff_max=600, retry_jitter=True)

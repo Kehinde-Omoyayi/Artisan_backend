@@ -51,7 +51,9 @@ class AdditionalOrderPaymentTests(TestCase):
         offer = BookingAdditionalOffer.objects.create(
             order=self.order, revision=1, created_by=artisan_user, amount="8500.00",
             description="Replace the damaged breaker and test the circuit.", status=BookingAdditionalOffer.Status.ACCEPTED,
-            accepted_by=self.customer_user,
+            accepted_by=self.customer_user, customer_fee_kobo=15000,
+            commission_rate="0.1000", platform_commission_kobo=85000,
+            artisan_net_kobo=765000,
         )
         self.order.accepted_offer = offer
         self.order.save(update_fields=["accepted_offer", "updated_at"])

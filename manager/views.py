@@ -309,8 +309,14 @@ class ConfigIndexView(ManagerAPIView):
         ]
         pending = ConfigChangeRequest.objects.filter(status=ConfigChangeRequest.Status.PENDING).select_related(
             "requested_by").order_by("-created_at")[:20]
+        from home.models import ServiceCategory
+        categories = [
+            {"id": str(category.pricing_id), "legacy_id": str(category.pk), "label": category.name}
+            for category in ServiceCategory.objects.order_by("name")
+        ]
         return Response({
             "settings": visible,
+            "service_categories": categories,
             "pending_changes": [
                 {
                     "id": str(row.id), "key": row.key, "proposed_value": row.proposed_value,
@@ -318,6 +324,7 @@ class ConfigIndexView(ManagerAPIView):
                     "reason": row.reason, "requires_approval": row.requires_approval,
                     "requested_by": row.requested_by.get_full_name() or row.requested_by.email,
                     "requested_by_id": str(row.requested_by_id),
+                    "expected_version": row.expected_version,
                     "created_at": row.created_at.isoformat(),
                 }
                 for row in pending
@@ -351,10 +358,29 @@ class ConfigChangeView(ManagerAPIView):
         except ConfigError as exc:
             # A mistyped key is the caller's mistake, never a server fault.
             raise ValidationError({"key": str(exc)})
+        expected_version = request.data.get("expected_version")
+        if expected_version in (None, ""):
+            raise ValidationError({
+                "expected_version": "Reload the current configuration before proposing a change."
+            })
+        if isinstance(expected_version, bool):
+            raise ValidationError({"expected_version": "The pricing version is invalid. Reload and try again."})
+        try:
+            expected_version = int(expected_version)
+        except (TypeError, ValueError):
+            raise ValidationError({"expected_version": "The pricing version is invalid. Reload and try again."})
+        if expected_version < 0:
+            raise ValidationError({"expected_version": "The pricing version is invalid. Reload and try again."})
+        # Avoid burning a single-use financial grant when this form is already stale.
+        if expected_version != config_engine.current_version_number(key):
+            return Response(
+                {"detail": "This pricing setting changed after the page was loaded. Reload Manager Overview."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if not has_perm(request.user, spec["permission"]):
+            raise PermissionDenied("Your role cannot change this setting.")
         if spec["category"] == SENSITIVE:
             auth_service.require_step_up(request.user, "config:finance", _step_up_token(request))
-        elif not has_perm(request.user, spec["permission"]):
-            raise PermissionDenied("Your role cannot change this setting.")
         try:
             change = config_engine.request_change(
                 user=request.user,
@@ -362,9 +388,12 @@ class ConfigChangeView(ManagerAPIView):
                 value=request.data.get("value"),
                 reason=request.data.get("reason") or "",
                 effective_from=None,
+                expected_version=expected_version,
             )
         except config_engine.ConfigPermissionError as exc:
             raise PermissionDenied(str(exc))
+        except config_engine.ConfigConflictError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
         except config_engine.ConfigError as exc:
             raise ValidationError({"value": str(exc)})
         self.audit(request, "MANAGER_CONFIG_CHANGE_REQUESTED", "PLATFORM_CONFIG", key,
@@ -381,6 +410,7 @@ def _change_payload(change):
         "proposed_value": change.proposed_value,
         "preview": change.preview,
         "applied_version": change.applied_version,
+        "expected_version": change.expected_version,
         "created_at": change.created_at.isoformat(),
     }
 
@@ -396,6 +426,8 @@ class ConfigApproveView(ManagerAPIView):
             config_engine.approve_change(user=request.user, change=change)
         except config_engine.ConfigPermissionError as exc:
             raise PermissionDenied(str(exc))
+        except config_engine.ConfigConflictError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
         except config_engine.ConfigError as exc:
             raise ValidationError({"detail": str(exc)})
         return Response(_change_payload(change))
@@ -445,6 +477,8 @@ class ConfigRollbackView(ManagerAPIView):
             )
         except PlatformConfigVersion.DoesNotExist:
             raise ValidationError({"version": "That version does not exist."})
+        except config_engine.ConfigConflictError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
         except config_engine.ConfigError as exc:
             raise ValidationError({"detail": str(exc)})
         return Response(_change_payload(change), status=status.HTTP_201_CREATED)

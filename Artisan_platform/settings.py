@@ -587,6 +587,14 @@ PROMOTION_PERFORMANCE_DEDUPE_DAYS = config(
 PROMOTION_PAYMENT_EXPIRY_MINUTES = config(
     "PROMOTION_PAYMENT_EXPIRY_MINUTES", default=30, cast=int
 )
+# A task that was published but never received by a worker may be re-published
+# after this lease. Worker-received tasks are fenced separately in the payment row.
+PROMOTION_PAYMENT_DISPATCH_STALE_SECONDS = config(
+    "PROMOTION_PAYMENT_DISPATCH_STALE_SECONDS", default=180, cast=int
+)
+PROMOTION_PAYMENT_WORKER_LEASE_SECONDS = config(
+    "PROMOTION_PAYMENT_WORKER_LEASE_SECONDS", default=240, cast=int
+)
 
 CELERY_TASK_ROUTES = {
     # Manager console: analytical work on its own queues so it can never starve payments.
@@ -611,6 +619,7 @@ CELERY_TASK_ROUTES = {
     "home.tasks.purge_expired_staff_security_challenges": {"queue": "maintenance"},
     # Payout-account change authorisation email.
     "payments.tasks.send_payout_change_email": {"queue": "notifications"},
+    "payments.tasks.send_payment_receipt_email": {"queue": "notifications"},
     # KYC and verification.
     "services.tasks.verify_nin_async": {"queue": "verification"},
     "services.tasks.initiate_bvn_async": {"queue": "verification"},
@@ -663,6 +672,13 @@ CELERY_BEAT_SCHEDULE = {
         "kwargs": {
             "limit": 25,
         },
+    },
+    # Drain the durable outbox even when an on-commit broker wake-up failed.
+    # This also processes due payment receipt retries without blocking requests.
+    "dispatch-outbox-every-minute": {
+        "task": "core.tasks.dispatch_outbox_events",
+        "schedule": 60.0,
+        "kwargs": {"batch_size": 100},
     },
 }
 

@@ -690,3 +690,180 @@ def reconcile_unknown_bank_transfers(batch_size=50):
         "unresolved": unresolved,
         "failed": failed,
     }
+
+
+
+def _wake_payment_receipt_outbox():
+    try:
+        from core.tasks import dispatch_outbox_events
+        dispatch_outbox_events.delay(batch_size=100)
+    except Exception:
+        # The outbox Beat schedule retries publication even if this immediate
+        # wake-up cannot reach the broker.
+        logger.exception("payment_receipt_outbox_wakeup_failed")
+
+
+def _schedule_payment_receipt_retry(receipt):
+    from core.services import enqueue_outbox
+
+    event = enqueue_outbox(
+        event_type="payment.receipt_email",
+        event_key=f"payment-receipt:{receipt.pk}:retry:{receipt.attempt_count}",
+        payload={"receipt_email_id": str(receipt.pk)},
+    )
+    if event.processed_at is None:
+        event.available_at = receipt.next_attempt_at or timezone.now()
+        event.dead_lettered_at = None
+        event.last_error = ""
+        event.save(update_fields=["available_at", "dead_lettered_at", "last_error", "updated_at"])
+        transaction.on_commit(_wake_payment_receipt_outbox, robust=True)
+
+
+@shared_task
+
+def send_payment_receipt_email(receipt_email_id):
+    """Send one verified payment receipt from its immutable receipt snapshot.
+
+    The database row is the idempotency fence. A concurrent/duplicate task sees
+    SENT or SENDING and does not issue another message. Known transient failures
+    are returned to the durable outbox for a bounded retry; permanent failures
+    are recorded for operator review.
+    """
+    from urllib.parse import urlsplit
+    import smtplib
+
+    from django.template.loader import render_to_string
+    from home.email_brand import BrandedEmailMultiAlternatives
+    from home.email_errors import (
+        EMAIL_MAX_RETRIES,
+        PERMANENT,
+        classify_email_exception,
+        describe_email_error,
+        retry_countdown,
+    )
+    from .models import PaymentReceiptEmail
+
+    with transaction.atomic():
+        receipt = (
+            PaymentReceiptEmail.objects.select_for_update()
+            .filter(pk=receipt_email_id)
+            .first()
+        )
+        if receipt is None:
+            return {"status": "not_found"}
+        if receipt.status in {
+            PaymentReceiptEmail.Status.SENT,
+            PaymentReceiptEmail.Status.SKIPPED,
+        }:
+            return {"status": receipt.status.casefold()}
+        if receipt.status == PaymentReceiptEmail.Status.SENDING:
+            return {"status": "already_sending"}
+        if receipt.status != PaymentReceiptEmail.Status.PENDING:
+            return {"status": receipt.status.casefold()}
+        if receipt.next_attempt_at and receipt.next_attempt_at > timezone.now():
+            return {"status": "not_due"}
+        if not receipt.recipient_email or not isinstance(receipt.receipt_data, dict):
+            receipt.status = PaymentReceiptEmail.Status.SKIPPED
+            receipt.last_error = "Receipt recipient or snapshot is unavailable."
+            receipt.save(update_fields=["status", "last_error", "updated_at"])
+            return {"status": "skipped"}
+
+        receipt.status = PaymentReceiptEmail.Status.SENDING
+        receipt.attempt_count += 1
+        receipt.last_attempt_at = timezone.now()
+        receipt.next_attempt_at = None
+        receipt.save(update_fields=["status", "attempt_count", "last_attempt_at", "next_attempt_at", "updated_at"])
+        snapshot = dict(receipt.receipt_data)
+        recipient_email = receipt.recipient_email
+        recipient_name = receipt.recipient_name or "there"
+        subject = receipt.subject
+        stable_receipt_id = str(receipt.pk)
+        attempt_count = receipt.attempt_count
+
+    context = {
+        "subject": subject,
+        "recipient_name": recipient_name,
+        "receipt": snapshot,
+    }
+    try:
+        text_body = render_to_string("emails/payment_receipt.txt", context).strip()
+        html_body = render_to_string("emails/payment_receipt.html", context)
+        domain = urlsplit(str(getattr(settings, "SITE_URL", "") or "")).hostname or "artisanmarketplace.local"
+        message = BrandedEmailMultiAlternatives(
+            subject=subject,
+            body=text_body,
+            from_email=getattr(settings, "DEFAULT_FROM_EMAIL", None),
+            to=[recipient_email],
+            headers={
+                "Message-ID": f"<payment-receipt-{stable_receipt_id}@{domain}>",
+                "X-Artisan-Payment-Receipt-ID": stable_receipt_id,
+            },
+        )
+        message.attach_alternative(html_body, "text/html")
+        sent = message.send(fail_silently=False)
+        if sent != 1:
+            raise RuntimeError("Configured email backend did not accept the receipt message.")
+    except Exception as exc:
+        kind = classify_email_exception(exc)
+        error_code = describe_email_error(exc)
+        # A server disconnect/timeout while handing off message data has an
+        # ambiguous outcome: the remote SMTP server may already have accepted
+        # the message. Do not auto-send a second copy in that case. An operator
+        # can reconcile provider logs and use the explicit failed-receipt retry.
+        uncertain_smtp_outcome = isinstance(
+            exc, (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionResetError, ConnectionAbortedError)
+        )
+        should_retry = (
+            kind != PERMANENT
+            and not uncertain_smtp_outcome
+            and attempt_count <= EMAIL_MAX_RETRIES
+        )
+        with transaction.atomic():
+            current = PaymentReceiptEmail.objects.select_for_update().get(pk=receipt_email_id)
+            if current.status == PaymentReceiptEmail.Status.SENDING:
+                current.last_error = error_code[:240]
+                current.status = (
+                    PaymentReceiptEmail.Status.PENDING
+                    if should_retry
+                    else PaymentReceiptEmail.Status.FAILED
+                )
+                if should_retry:
+                    from datetime import timedelta
+                    retry_at = timezone.now() + timedelta(seconds=retry_countdown(attempt_count))
+                    current.next_attempt_at = retry_at
+                else:
+                    current.next_attempt_at = None
+                current.save(update_fields=["status", "next_attempt_at", "last_error", "updated_at"])
+                if should_retry:
+                    _schedule_payment_receipt_retry(current)
+        logger.warning(
+            "payment_receipt_email_failed receipt_id=%s attempt=%s error=%s retry=%s",
+            stable_receipt_id,
+            attempt_count,
+            error_code,
+            should_retry,
+        )
+        return {
+            "status": "retry_queued" if should_retry else "failed",
+            "receipt_email_id": stable_receipt_id,
+            "attempt": attempt_count,
+        }
+
+    with transaction.atomic():
+        current = PaymentReceiptEmail.objects.select_for_update().get(pk=receipt_email_id)
+        if current.status == PaymentReceiptEmail.Status.SENDING:
+            current.status = PaymentReceiptEmail.Status.SENT
+            current.sent_at = timezone.now()
+            current.next_attempt_at = None
+            current.last_error = ""
+            current.save(update_fields=["status", "sent_at", "next_attempt_at", "last_error", "updated_at"])
+    logger.info(
+        "payment_receipt_email_sent receipt_id=%s attempt=%s",
+        stable_receipt_id,
+        attempt_count,
+    )
+    return {
+        "status": "sent",
+        "receipt_email_id": stable_receipt_id,
+        "attempt": attempt_count,
+    }

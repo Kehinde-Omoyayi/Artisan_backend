@@ -20,6 +20,7 @@ class PaymentSerializer(serializers.ModelSerializer):
     conversation_id = serializers.SerializerMethodField()
     receipt = serializers.SerializerMethodField()
     payout = serializers.SerializerMethodField()
+    provider_status = serializers.SerializerMethodField()
 
     class Meta:
         model = EscrowPayment
@@ -30,6 +31,15 @@ class PaymentSerializer(serializers.ModelSerializer):
         ]
 
     currency = serializers.CharField(default="NGN", read_only=True)
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get("request")
+        if not request or not getattr(request, "user", None) or not user_has_support_role(
+            request.user, {SUPPORT_ADMIN, SUPPORT_FINANCE}
+        ):
+            fields.pop("provider_status", None)
+        return fields
 
     def get_payout(self, obj) -> dict | None:
         request = self.context.get("request")
@@ -201,10 +211,9 @@ class PaymentSerializer(serializers.ModelSerializer):
     def get_failure_reason(self, obj) -> str | None:
         """Why the provider refused, for the person who can do something about it.
 
-        When a checkout cannot be minted the payment ends up FAILED with the
-        provider's own words in `failure_reason`. Hiding it leaves the payer
-        staring at "Payment could not be confirmed" with no way forward, so the
-        owner (and support) see it; the artisan does not need it.
+        Internal failure details are reserved for finance and support staff.
+        Payment owners receive neutral next-step guidance, and artisans do not
+        receive payer-facing failure details.
         """
         request = self.context.get("request")
         if not request or not request.user.is_authenticated:
@@ -213,7 +222,22 @@ class PaymentSerializer(serializers.ModelSerializer):
             request.user, {SUPPORT_ADMIN, SUPPORT_FINANCE}
         ):
             return None
-        return (obj.failure_reason or "").strip() or None
+        if user_has_support_role(request.user, {SUPPORT_ADMIN, SUPPORT_FINANCE}):
+            return (obj.failure_reason or "").strip() or None
+        if obj.status == EscrowPayment.Status.FAILED:
+            return (
+                "The payment could not be confirmed. If money was deducted, contact support "
+                "before trying again. Otherwise, request a fresh secure payment link."
+            )
+        return None
+
+    def get_provider_status(self, obj) -> str | None:
+        request = self.context.get("request")
+        if request and request.user.is_authenticated and user_has_support_role(
+            request.user, {SUPPORT_ADMIN, SUPPORT_FINANCE}
+        ):
+            return (obj.provider_status or "").strip() or None
+        return None
 
     def get_artisan_payout(self, obj) -> float | None:
         request = self.context.get("request")

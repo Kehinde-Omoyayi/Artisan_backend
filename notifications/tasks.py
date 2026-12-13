@@ -5,6 +5,7 @@ from celery import shared_task
 from redis.exceptions import RedisError
 from home.email_brand import BrandedEmailMultiAlternatives as EmailMultiAlternatives
 from django.template.loader import render_to_string
+from django.utils import timezone
 
 from core.exceptions import PermanentTaskError
 from home.email_errors import (
@@ -49,12 +50,37 @@ def send_email_notification(
     action_url=None,
     action_label=None,
     attachments=None,
+    campaign_delivery_id=None,
 ):
+    def update_campaign_delivery(status_value, error=""):
+        if not campaign_delivery_id:
+            return
+        try:
+            from manager.models import CampaignDelivery
+            CampaignDelivery.objects.filter(pk=campaign_delivery_id).update(status=status_value, error=error[:240], sent_at=timezone.now() if status_value in {CampaignDelivery.Status.SENT, CampaignDelivery.Status.DELIVERED} else None)
+            from manager.services.campaigns import finalize_campaign_if_drained
+            delivery = CampaignDelivery.objects.filter(pk=campaign_delivery_id).values_list("campaign_id", flat=True).first()
+            if delivery:
+                finalize_campaign_if_drained(delivery)
+        except Exception:
+            logger.exception("campaign_email_delivery_state_update_failed delivery_id=%s", campaign_delivery_id)
+
+    if campaign_delivery_id:
+        from manager.models import Campaign, CampaignDelivery
+        delivery = CampaignDelivery.objects.select_related("campaign").filter(pk=campaign_delivery_id).first()
+        if delivery is None:
+            return {"status": "missing_campaign_delivery"}
+        if delivery.status in {CampaignDelivery.Status.DELIVERED, CampaignDelivery.Status.SENT}:
+            return {"status": "duplicate_campaign_delivery"}
+        if delivery.status == CampaignDelivery.Status.SKIPPED or delivery.campaign.status == Campaign.Status.CANCELLED:
+            return {"status": "campaign_cancelled"}
+        CampaignDelivery.objects.filter(pk=campaign_delivery_id, status__in=[CampaignDelivery.Status.QUEUED, CampaignDelivery.Status.DISPATCHED, CampaignDelivery.Status.SENDING]).update(status=CampaignDelivery.Status.SENDING)
     if not recipient_email:
         logger.warning(
             "Notification skipped: recipient has no email. event=%s",
             event_key,
         )
+        update_campaign_delivery("FAILED", "MISSING_EMAIL")
         return {"status": "skipped", "reason": "missing_email"}
 
     try:
@@ -66,6 +92,7 @@ def send_email_notification(
             "Duplicate notification skipped. event=%s",
             event_key,
         )
+        update_campaign_delivery("SENT")
         return {"status": "duplicate"}
 
     token = str(uuid.uuid4())
@@ -159,9 +186,12 @@ def send_email_notification(
             )
             if kind == PERMANENT:
                 # Dead-letter immediately: re-queueing an impossible send only hides the failure.
+                update_campaign_delivery("FAILED", error)
                 raise PermanentTaskError(error) from exc
             # Transient, ladder exhausted: let the outbox apply its own slower backoff.
+            update_campaign_delivery("FAILED", error)
             raise
+        update_campaign_delivery("SENT")
         try:
             mark_sent(event_key)
         except RedisError:

@@ -34,12 +34,13 @@ class CustomerCancellationRiskView(APIView):
         tags=["Customer Risk"],
         summary="Get customer payment cancellation risk",
         description=(
-            "Returns the customer's rolling payment cancellation risk score "
-            "(points out of five and the matching percentage), the qualifying "
-            "payment cancellations in the window and every manual adjustment "
-            "made by customer support. Booking cancellations are never scored, "
-            "and reaching the top of the scale raises a review: it never blocks "
-            "the account."
+            "Returns the customer's rolling cancellation risk score (points out "
+            "of five and the matching percentage), qualifying payment and "
+            "customer-initiated booking cancellations, and manual support "
+            "adjustments. Payment cancellations contribute 1.00 point and "
+            "customer-initiated booking cancellations contribute 0.50 point. "
+            "Other initiators are not scored. Reaching the review threshold "
+            "raises a support review and does not automatically block the account."
         ),
         responses={
             200: CustomerCancellationRiskSerializer,
@@ -154,9 +155,10 @@ class SupportCustomerRiskAdjustView(APIView):
         tags=["Customer Risk"],
         summary="Adjust a customer's risk points (support)",
         description=(
-            "Add, remove, set or reset a customer's payment cancellation risk "
-            "points. A reason is always required, the adjustment is written to "
-            "the audit trail, the original payment cancellation history is never "
+            "Add, remove, set or reset a customer's cancellation risk points. "
+            "Decimal half-points are preserved. A reason is always required, "
+            "the adjustment is written to the audit trail, and the original "
+            "cancellation history is never "
             "touched, and the customer is told the outcome. Customer support can "
             "never change any other customer field through this endpoint."
         ),

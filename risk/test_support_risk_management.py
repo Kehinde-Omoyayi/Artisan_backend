@@ -177,6 +177,24 @@ class SupportRiskManagementTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_support_can_set_a_fractional_score_without_truncation(self):
+        self.auth(self.agent)
+        response = self.client.post(
+            f"/api/v1/risk/support/customers/{self.customer.pk}/adjust/",
+            {
+                "action": "SET",
+                "points": "3.50",
+                "reason": "Appeal review confirms a fractional correction is appropriate.",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["cancellation_points"], "3.50")
+        self.assertEqual(response.data["score_label"], "3.5/5")
+        adjustment = CustomerRiskAdjustment.objects.get()
+        self.assertEqual(adjustment.new_points, Decimal("3.50"))
+        self.assertEqual(adjustment.delta, Decimal("3.50"))
+
     # 3 -----------------------------------------------------------------
     def test_the_original_history_survives_an_adjustment(self):
         self.score_one_point()

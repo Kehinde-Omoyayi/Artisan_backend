@@ -649,31 +649,38 @@ def _payment_conversation(payment):
 
 
 def notify_payment_held(payment):
-    """The money landed: both sides are told, by email and in the app.
+    """The money landed: the payer gets an in-app notice and structured receipt.
 
-    The customer gets a receipt-style confirmation, the artisan gets the news
-    that the escrow is funded. Both are popups that point back at the chat,
-    because that is where the work and the schedule were agreed.
+    The artisan receives the existing escrow-funded email and in-app notice.
+    Both notices point back at the chat, where the work and schedule were agreed.
     """
     is_addon = bool(payment.addon_order_id)
     target = _addon_label(payment) if is_addon else _booking_label(payment)
     action_url, _ = _payment_action(payment, fallback_label="Open the chat", prefer="conversation")
     amount = _money(payment.total_amount_kobo // 100)
 
-    schedule_email(
-        event_key=f"{NotificationEvent.PAYMENT_HELD}:{payment.id}:customer",
-        recipient=payment.customer,
-        subject="Add-on payment confirmed" if is_addon else "Payment confirmed",
-        message=(
-            f"Your payment of {amount} for the {target} has been confirmed and is "
-            "protected in escrow. The artisan is paid only after you confirm the "
-            "work is complete."
-        ),
-        action_url=action_url,
-        action_label="Open the chat",
-        popup="toast",
-        extra_data=_payment_extra_data(payment, amount=amount),
-    )
+    # The payer receives the dedicated, structured financial receipt from the
+    # payment-receipt outbox. Keep the in-app confirmation here, but do not send a
+    # second generic payment email with less transaction detail.
+    try:
+        create_in_app_notification(
+            user=payment.customer,
+            event_key=f"{NotificationEvent.PAYMENT_HELD}:{payment.id}:customer",
+            title="Add-on payment confirmed" if is_addon else "Payment confirmed",
+            message=(
+                f"Your payment of {amount} for the {target} has been confirmed and is "
+                "secured in escrow. The artisan is paid only after the booking completion "
+                "and release process is satisfied."
+            ),
+            data={
+                "action_url": absolute_url(action_url),
+                "action_label": "Open the chat",
+                "popup": "toast",
+                **_payment_extra_data(payment, amount=amount),
+            },
+        )
+    except Exception:
+        logger.exception("payment_held_customer_in_app_notification_failed payment=%s", payment.id)
 
     schedule_email(
         event_key=f"{NotificationEvent.PAYMENT_HELD}:{payment.id}:artisan",
@@ -795,7 +802,7 @@ def notify_payout_account_verified(artisan_user, account_last4):
         recipient=artisan_user,
         subject="Your payout account is verified",
         message=(
-            f"Your payout account ending in {account_last4} was verified with Flutterwave and activated. "
+            f"Your payout account ending in {account_last4} was verified and activated. "
             "Payouts can now be sent to this account."
         ),
     )
@@ -1256,7 +1263,7 @@ def notify_promotion_campaign_update(campaign, *, action, reason=""):
         "RESTORED": ("Promotion campaign restored", "Your campaign was restored with its remaining paid duration and re-entered the paid queue."),
         "REVOKED": ("Promotion campaign ended", "Your promotion campaign was revoked. Any refund due under the accepted terms must go through the separate authorized refund approval and execution process."),
         "EXPIRED": ("Promotion campaign ended", "Your paid promotion term has ended."),
-        "PAYMENT_REVIEW": ("Promotion payment needs review", "Flutterwave reported a payment that could not be safely matched to the approved promotion. Customer Support will review it; the campaign is not active."),
+        "PAYMENT_REVIEW": ("Promotion payment needs review", "A payment could not be safely matched to the approved promotion. Customer Support will review it; the campaign is not active."),
     }
     subject, base_message = labels.get(action, ("Promotion campaign updated", "Your promotion campaign status changed."))
     detail = f" Campaign: {campaign.plan_name_snapshot} for {campaign.inventory.target_label}."
@@ -1315,8 +1322,8 @@ def notify_payout_batch(batch, state):
         "pending": (
             NotificationEvent.PAYOUT_PENDING,
             "is processing",
-            "has been submitted to Flutterwave. It will only be "
-            "marked paid after provider confirmation.",
+            "has been submitted for processing. It will only be "
+            "marked paid after payment confirmation.",
         ),
         "successful": (
             NotificationEvent.PAYOUT_SUCCESSFUL,
@@ -1327,7 +1334,7 @@ def notify_payout_batch(batch, state):
         "failed": (
             NotificationEvent.PAYOUT_FAILED,
             "requires review",
-            "was not confirmed by Flutterwave. Your earning remains "
+            "was not confirmed. Your earning remains "
             "recorded and requires review. No replacement transfer "
             "has been created.",
         ),

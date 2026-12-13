@@ -310,7 +310,7 @@ class PaymentCancellationRiskWorkflowTests(IntegrationTestCase):
 
 
 class BookingCancellationResendWorkflowTests(IntegrationTestCase):
-    def test_workflow_d_booking_cancellation_scores_no_risk_point(self):
+    def test_workflow_d_customer_booking_cancellation_scores_half_point(self):
         booking = self.make_booking(status=Booking.Status.REQUESTED)
 
         self.auth(self.customer_user)
@@ -328,8 +328,9 @@ class BookingCancellationResendWorkflowTests(IntegrationTestCase):
         booking.refresh_from_db()
         self.assertEqual(booking.status, Booking.Status.CANCELLED)
 
-        # A booking cancellation is not a payment cancellation: no point.
-        self.assertEqual(get_customer_risk_profile(self.customer).cancellation_points, 0)
+        # Booking cancellations have their own half-point weight and do not
+        # create a payment-cancellation event.
+        self.assertEqual(get_customer_risk_profile(self.customer).cancellation_points, Decimal("0.50"))
         self.assertEqual(
             CustomerPaymentCancellationEvent.objects.filter(
                 customer=self.customer

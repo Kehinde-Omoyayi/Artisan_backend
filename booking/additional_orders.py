@@ -1,11 +1,9 @@
 from decimal import Decimal, InvalidOperation
 
-from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
-from core.policies import MAX_SERVICE_AMOUNT_KOBO
 from core.pricing import MIN_INDIVIDUAL_PRICE, MIN_INDIVIDUAL_PRICE_MESSAGE
 from notifications.constants import NotificationEvent
 from payments.models import EscrowPayment
@@ -24,7 +22,8 @@ def _normalize_addon_amount(value):
     amount_kobo = int(amount * 100)
     if amount_kobo % 100:
         raise ValidationError({"amount": "Add-on payments must be in whole naira for the current payment provider."})
-    maximum = getattr(settings, "MAX_SERVICE_AMOUNT_KOBO", MAX_SERVICE_AMOUNT_KOBO)
+    from manager.services.fees import transaction_limit_kobo
+    maximum = transaction_limit_kobo()
     if amount_kobo > maximum:
         raise ValidationError({"amount": "Add-on order amount exceeds the platform transaction limit."})
     return amount
@@ -124,7 +123,7 @@ def create_additional_order(*, booking_id, user, amount, description):
     with transaction.atomic():
         try:
             booking = Booking.objects.select_for_update(of=("self",)).select_related(
-                "customer__user", "artisan__user", "request"
+                "customer__user", "artisan__user", "request__category"
             ).get(pk=booking_id)
         except Booking.DoesNotExist as exc:
             raise ValidationError("Booking not found.") from exc
@@ -202,7 +201,7 @@ def respond_to_additional_order(*, booking_id, order_id, offer_id, user, action,
     with transaction.atomic():
         try:
             booking = Booking.objects.select_for_update(of=("self",)).select_related(
-                "customer__user", "artisan__user", "request"
+                "customer__user", "artisan__user", "request__category"
             ).get(pk=booking_id)
             order = BookingAdditionalOrder.objects.select_for_update(of=("self",)).get(
                 pk=order_id, booking=booking
@@ -231,9 +230,28 @@ def respond_to_additional_order(*, booking_id, order_id, offer_id, user, action,
         previous_revision = offer.revision
         offer.responded_at = timezone.now()
         if action == "accept":
+            from manager.services.fees import quote as fee_quote
+            category = getattr(booking.request, "category", None)
+            legacy_category_key = getattr(category, "pk", None)
+            category_pricing_id = getattr(category, "pricing_id", None)
+            amount_kobo = int((offer.amount * Decimal("100")).quantize(Decimal("1")))
+            try:
+                financial = fee_quote(
+                    amount_kobo, category_slug=category_pricing_id, legacy_category_key=legacy_category_key
+                )
+            except Exception as exc:
+                raise ValidationError({"financial_terms": "Current platform pricing is unavailable. The add-on was not accepted; retry after finance configuration is restored."}) from exc
+            offer.customer_fee_kobo = financial["customer_fee_kobo"]
+            offer.commission_rate = financial["commission_rate"]
+            offer.platform_commission_kobo = financial["platform_commission_kobo"]
+            offer.artisan_net_kobo = financial["artisan_payout_kobo"]
+            from payments.payout_eligibility import minimum_kobo
+            if offer.artisan_net_kobo < minimum_kobo():
+                raise ValidationError({"financial_terms": "The agreed add-on amount does not meet the minimum artisan net entitlement after commission."})
             offer.status = BookingAdditionalOffer.Status.ACCEPTED
             offer.accepted_by = user
-            offer.save(update_fields=["status", "accepted_by", "responded_at", "updated_at"])
+            offer.save(update_fields=["status", "accepted_by", "responded_at", "customer_fee_kobo",
+                                      "commission_rate", "platform_commission_kobo", "artisan_net_kobo", "updated_at"])
             order.status = BookingAdditionalOrder.Status.APPROVED
             order.accepted_offer = offer
             order.save(update_fields=["status", "accepted_offer", "updated_at"])

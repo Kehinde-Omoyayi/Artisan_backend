@@ -59,25 +59,38 @@ def customer_fee_kobo(service_amount_kobo: int, *, fee_policy: FeePolicy) -> int
     return max(0, fee)
 
 
-def commission_rate_for(fee_policy: FeePolicy, category_slug=None) -> Decimal:
+def transaction_limit_kobo(*, now=None, override=None) -> int:
+    """Current authoritative maximum service/add-on quote amount in kobo."""
+    return int(_value("fees.transaction_limit_kobo", override, now))
+
+
+def commission_rate_for(fee_policy: FeePolicy, category_slug=None, legacy_category_key=None) -> Decimal:
+    # category_slug is retained as the public keyword for backwards compatibility,
+    # but new callers pass the category's immutable pricing_id.
     if category_slug:
         rate = fee_policy.overrides.get(str(category_slug))
+        if rate is not None:
+            return rate
+    # Legacy overrides were keyed by ServiceCategory.name (the model's old PK).
+    # Keep these active until a manager next saves the category override form.
+    if legacy_category_key:
+        rate = fee_policy.overrides.get(str(legacy_category_key))
         if rate is not None:
             return rate
     return fee_policy.commission_rate
 
 
-def quote(service_amount_kobo: int, *, category_slug=None, override=None, now=None) -> dict:
+def quote(service_amount_kobo: int, *, category_slug=None, legacy_category_key=None, override=None, now=None) -> dict:
     """Return the same money contract ``calculate_booking_money`` returns."""
     if isinstance(service_amount_kobo, bool) or not isinstance(service_amount_kobo, int):
         raise ValueError("service_amount_kobo must be an integer.")
     if service_amount_kobo <= 0:
         raise ValueError("Service amount must be greater than zero.")
-    limit = int(_value("fees.transaction_limit_kobo", override, now))
+    limit = transaction_limit_kobo(override=override, now=now)
     if service_amount_kobo > limit:
         raise ValueError("Service amount exceeds the platform transaction limit.")
     fee_policy = policy(now=now, override=override)
-    rate = commission_rate_for(fee_policy, category_slug)
+    rate = commission_rate_for(fee_policy, category_slug, legacy_category_key)
     try:
         commission_kobo = int((Decimal(service_amount_kobo) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     except InvalidOperation:  # pragma: no cover - guarded by configuration validation

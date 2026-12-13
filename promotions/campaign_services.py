@@ -15,6 +15,7 @@ from rest_framework.exceptions import ValidationError
 
 from core.services import create_audit_log
 from home.models import Locations
+from services.geography import canonical_state, canonical_location
 from notifications.events import notify_promotion_campaign_update
 from profiles.discovery_cache import invalidate_public_discovery_cache
 from .eligibility import promotion_eligibility
@@ -24,6 +25,8 @@ from .models import (
     PromotionCampaign,
     PromotionCampaignAction,
     PromotionInventory,
+    PromotionInventoryTypeConfig,
+    PromotionTargetPriceOverride,
     PromotionPayment,
     PromotionPlan,
 )
@@ -52,17 +55,15 @@ def _target_record(application):
         return {"promotion_type": promotion_type, "target_key": key, "institution": institution, "area_location": None, "state_country": "", "state_name": "", "label": label}
     if promotion_type == PromotionApplication.PromotionType.AREA:
         location = application.area_location
-        if not location:
-            raise ValidationError({"target": "The approved area is no longer available."})
+        if not location or not canonical_location(location.country, location.state, location.area):
+            raise ValidationError({"target": "The approved area is no longer present in the canonical geographical catalogue."})
         label = str(location)
         return {"promotion_type": promotion_type, "target_key": f"AREA:{location.pk}", "institution": None, "area_location": location, "state_country": "", "state_name": "", "label": label}
     if promotion_type == PromotionApplication.PromotionType.STATE:
-        country, state = " ".join(application.state_country.split()), " ".join(application.state_name.split())
-        locations = Locations.objects.filter(country__iexact=country, state__iexact=state).order_by("country", "state", "pk")
-        canonical = locations.first()
+        canonical = canonical_state(application.state_country, application.state_name)
         if not canonical:
-            raise ValidationError({"target": "The approved country/state pair is no longer present in the supported location catalogue."})
-        country, state = " ".join(canonical.country.split()), " ".join(canonical.state.split())
+            raise ValidationError({"target": "The approved country/state pair is no longer present in the canonical geographical catalogue."})
+        country, state = canonical["country"], canonical["state"]
         key = f"STATE:{_norm(country)}:{_norm(state)}"
         return {"promotion_type": promotion_type, "target_key": key, "institution": None, "area_location": None, "state_country": country, "state_name": state, "label": f"{state}, {country}"}
     return {"promotion_type": PromotionApplication.PromotionType.HOMEPAGE, "target_key": "HOMEPAGE", "institution": None, "area_location": None, "state_country": "", "state_name": "", "label": "Homepage Feature"}
@@ -88,10 +89,11 @@ def _inventory_for_application(application, *, create=True):
     target = _target_record(application)
     if not create:
         return PromotionInventory.objects.filter(target_key=target["target_key"]).first()
+    type_config = PromotionInventoryTypeConfig.objects.filter(promotion_type=target["promotion_type"]).first()
     default_capacity = (
         getattr(settings, "PROMOTION_HOMEPAGE_CAPACITY", 3)
         if target["promotion_type"] == PromotionApplication.PromotionType.HOMEPAGE
-        else getattr(settings, "PROMOTION_DEFAULT_TARGET_CAPACITY", 20)
+        else (type_config.capacity_per_target if type_config else getattr(settings, "PROMOTION_DEFAULT_TARGET_CAPACITY", 20))
     )
     try:
         inventory, _ = PromotionInventory.objects.get_or_create(
@@ -211,7 +213,7 @@ def estimate_earliest_start(inventory, *, duration_days, now=None):
     return _earliest_slot(intervals, inventory.capacity, now)
 
 
-def _quote_fingerprint(application, inventory, plan):
+def _quote_fingerprint(application, inventory, plan, price_kobo=None):
     payload = {
         "application": str(application.pk),
         "revision": str(application.latest_revision.pk),
@@ -219,11 +221,19 @@ def _quote_fingerprint(application, inventory, plan):
         "target_key": inventory.target_key,
         "plan": str(plan.pk),
         "version": plan.version,
-        "price_kobo": plan.price_kobo,
+        "price_kobo": int(plan.price_kobo if price_kobo is None else price_kobo),
         "duration_days": plan.duration_days,
         "terms": plan.terms_text,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def effective_target_price(application, plan, inventory=None):
+    inventory = inventory or _inventory_for_application(application)
+    override = PromotionTargetPriceOverride.objects.filter(target_key=inventory.target_key).first()
+    if override:
+        return int(override.price_kobo), override
+    return int(plan.price_kobo), None
 
 
 def create_checkout_offer(application, *, now=None):
@@ -233,6 +243,8 @@ def create_checkout_offer(application, *, now=None):
     except PromotionPlan.DoesNotExist:
         raise ValidationError({"plan": "This promotion product has not been configured by a manager."}) from None
     inventory = _inventory_for_application(application)
+    inventory_config = PromotionInventoryTypeConfig.objects.filter(promotion_type=application.promotion_type).first()
+    inventory_type_active = inventory_config.is_active if inventory_config else True
     existing_campaign = PromotionCampaign.objects.filter(application=application).first()
     if existing_campaign:
         if existing_campaign.status != PromotionCampaign.Status.PENDING_PAYMENT or existing_campaign.payment_verified_at:
@@ -246,13 +258,13 @@ def create_checkout_offer(application, *, now=None):
             terms_version = existing_campaign.accepted_terms_version
             available = True
         else:
-            plan_name, price_kobo, duration_days = plan.name, plan.price_kobo, plan.duration_days
+            plan_name, price_kobo, duration_days = plan.name, effective_target_price(application, plan, inventory)[0], plan.duration_days
             terms_text, terms_version = plan.terms_text, plan.version
-            available = bool(plan.is_enabled and plan.price_kobo > 0 and plan.terms_text.strip())
+            available = bool(inventory_type_active and plan.is_enabled and price_kobo > 0 and plan.terms_text.strip())
     else:
-        plan_name, price_kobo, duration_days = plan.name, plan.price_kobo, plan.duration_days
+        plan_name, price_kobo, duration_days = plan.name, effective_target_price(application, plan, inventory)[0], plan.duration_days
         terms_text, terms_version = plan.terms_text, plan.version
-        available = bool(plan.is_enabled and plan.price_kobo > 0 and plan.terms_text.strip())
+        available = bool(inventory_type_active and plan.is_enabled and price_kobo > 0 and plan.terms_text.strip())
     now = now or timezone.now()
     earliest = estimate_earliest_start(inventory, duration_days=duration_days, now=now)
     token_data = {
@@ -266,7 +278,7 @@ def create_checkout_offer(application, *, now=None):
         "plan_name": plan_name,
         "terms_text": terms_text,
         "terms_version": terms_version,
-        "fingerprint": _quote_fingerprint(application, inventory, plan),
+        "fingerprint": _quote_fingerprint(application, inventory, plan, price_kobo),
         "issued_at": now.isoformat(),
     }
     token = signing.dumps(token_data, salt=QUOTE_SALT, compress=True)
@@ -289,6 +301,7 @@ def create_checkout_offer(application, *, now=None):
         "plan_name": plan_name,
         "price": str(Decimal(price_kobo) / Decimal(100)),
         "price_kobo": price_kobo,
+        "price_source": "SNAPSHOT" if (existing_campaign and existing_campaign.payments.exists()) else ("TARGET_OVERRIDE" if PromotionTargetPriceOverride.objects.filter(target_key=inventory.target_key).exists() else "GENERAL_PLAN"),
         "currency": "NGN",
         "duration_days": duration_days,
         "terms_text": terms_text,
@@ -332,34 +345,41 @@ def start_campaign_checkout(application, *, user, quote_token, accepted_terms, a
     plan = PromotionPlan.objects.filter(promotion_type=application.promotion_type).first()
     if not plan:
         raise ValidationError({"plan": "This plan is not configured."})
+    existing_campaign_for_quote = PromotionCampaign.objects.filter(application=application).first()
+    accepted_price = (existing_campaign_for_quote.price_kobo if existing_campaign_for_quote and existing_campaign_for_quote.payments.exists() else effective_target_price(application, plan, inventory)[0])
     if (
         quote.get("application_id") != str(application.pk)
         or quote.get("revision_id") != str(revision.pk)
         or quote.get("target_key") != inventory.target_key
         or quote.get("plan_id") != str(plan.pk)
-        or quote.get("fingerprint") != _quote_fingerprint(application, inventory, plan)
+        or quote.get("fingerprint") != _quote_fingerprint(application, inventory, plan, accepted_price) or int(quote.get("price_kobo", -1)) != int(accepted_price)
         or int(quote.get("plan_version", -1)) != plan.version
     ):
         raise ValidationError({"quote_token": "The approved application or offer changed. Review the current offer before proceeding."})  # nosec B105: user-facing validation text, not a token
     if accepted_terms_version != quote.get("terms_version"):
         raise ValidationError({"accepted_terms_version": "The accepted terms version does not match this offer."})
-    if quote.get("terms_version") == plan.version and (not plan.is_enabled or plan.price_kobo <= 0 or not plan.terms_text.strip()):
+    if quote.get("terms_version") == plan.version and (not plan.is_enabled or accepted_price <= 0 or not plan.terms_text.strip()):
         raise ValidationError({"plan": "This plan is not currently available."})
+    inventory_config = PromotionInventoryTypeConfig.objects.filter(promotion_type=application.promotion_type).first()
+    if inventory_config and not inventory_config.is_active and not (existing_campaign_for_quote and existing_campaign_for_quote.payments.exists()):
+        raise ValidationError({"availability": "This inventory type is currently inactive for new paid campaigns."})
     now = now or timezone.now()
     with transaction.atomic():
         locked_application = PromotionApplication.objects.select_for_update(of=("self",)).select_related("artisan__user", "institution__location", "area_location").get(pk=application.pk)
         plan = PromotionPlan.objects.select_for_update(of=("self",)).get(pk=plan.pk)
         # Repeat offer, eligibility and snapshot checks after obtaining row locks.
+        existing_locked_campaign = PromotionCampaign.objects.select_for_update(of=("self",)).filter(application=locked_application).first()
+        locked_price = (existing_locked_campaign.price_kobo if existing_locked_campaign and existing_locked_campaign.payments.exists() else effective_target_price(locked_application, plan, _inventory_for_application(locked_application))[0])
         if (
             quote.get("application_id") != str(locked_application.pk)
             or quote.get("revision_id") != str(locked_application.latest_revision.pk)
             or quote.get("target_key") != _inventory_for_application(locked_application).target_key
             or quote.get("plan_id") != str(plan.pk)
-            or quote.get("fingerprint") != _quote_fingerprint(locked_application, _inventory_for_application(locked_application), plan)
+            or quote.get("fingerprint") != _quote_fingerprint(locked_application, _inventory_for_application(locked_application), plan, locked_price) or int(quote.get("price_kobo", -1)) != int(locked_price)
             or int(quote.get("plan_version", -1)) != plan.version
         ):
             raise ValidationError({"quote_token": "The approved application or plan changed while you were checking out. Refresh the offer and accept the current terms."})  # nosec B105: user-facing validation text, not a token
-        if int(quote.get("terms_version", -1)) == plan.version and (not plan.is_enabled or plan.price_kobo <= 0 or not plan.terms_text.strip()):
+        if int(quote.get("terms_version", -1)) == plan.version and (not plan.is_enabled or locked_price <= 0 or not plan.terms_text.strip()):
             raise ValidationError({"plan": "This plan is no longer available."})
         revision, snapshot, offerings = _application_snapshot_is_current(locked_application)
         inventory = _inventory_for_application(locked_application)

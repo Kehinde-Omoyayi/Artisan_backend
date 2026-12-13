@@ -344,3 +344,71 @@ class PayoutWalletGate(models.Model):
 
     class Meta:
         constraints = [models.CheckConstraint(condition=models.Q(currency="NGN"), name="payout_wallet_ngn_only")]
+
+
+class PaymentReceiptEmail(models.Model):
+    """Durable, idempotent customer/payer receipt delivery record.
+
+    Exactly one verified transaction is attached: either a booking/add-on escrow
+    payment or a paid promotion payment. The receipt payload and recipient are
+    snapshots taken at the point where provider verification succeeds.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        SENDING = "SENDING", "Sending"
+        SENT = "SENT", "Sent"
+        FAILED = "FAILED", "Failed"
+        SKIPPED = "SKIPPED", "Skipped"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    escrow_payment = models.OneToOneField(
+        "payments.EscrowPayment",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="customer_receipt_email",
+    )
+    promotion_payment = models.OneToOneField(
+        "promotions.PromotionPayment",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="payer_receipt_email",
+    )
+    receipt_number = models.CharField(max_length=48, unique=True)
+    recipient_email = models.EmailField(blank=True)
+    recipient_name = models.CharField(max_length=160, blank=True)
+    subject = models.CharField(max_length=255)
+    receipt_data = models.JSONField(default=dict, blank=True)
+    status = models.CharField(
+        max_length=12,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+    attempt_count = models.PositiveSmallIntegerField(default=0)
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    next_attempt_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=240, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(escrow_payment__isnull=False, promotion_payment__isnull=True)
+                    | models.Q(escrow_payment__isnull=True, promotion_payment__isnull=False)
+                ),
+                name="payment_receipt_exactly_one_source",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["status", "created_at"], name="payment_receipt_status_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.receipt_number} · {self.status}"

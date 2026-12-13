@@ -26,6 +26,39 @@ class PerBookingSettlementTests(World, TestCase):
         release = mark_payment_release_pending(payment.pk)
         return payment, release
 
+
+    def test_settlement_keeps_the_payment_payout_snapshot_after_manager_pricing_changes(self):
+        from manager.models import PlatformConfigVersion
+        from manager.services.config_engine import invalidate_cache
+
+        payment, release = self.reviewed_release(250_000)
+        saved_payout = payment.artisan_payout_kobo
+        changed_at = __import__("django.utils.timezone", fromlist=["now"]).now()
+        PlatformConfigVersion.objects.create(
+            key="fees.commission_rate", version=1, value="0.3000",
+            value_type="decimal", effective_from=changed_at,
+            note="A later approved manager pricing change",
+        )
+        PlatformConfigVersion.objects.create(
+            key="fees.customer_fee_kobo", version=1, value=50_000,
+            value_type="int", effective_from=changed_at,
+            note="A later approved manager fee change",
+        )
+        invalidate_cache()
+
+        payment.refresh_from_db()
+        release.refresh_from_db()
+        self.assertEqual(payment.artisan_payout_kobo, saved_payout)
+        self.assertEqual(release.amount_kobo, saved_payout)
+        self.assertEqual(release.payment_id, payment.id)
+
+        # The artisan earnings read model is sourced from the committed payment
+        # and release snapshots, never recalculated from the new manager rate.
+        from payments.earnings import summary as earnings_summary
+        earnings = earnings_summary(self.artisan)
+        self.assertEqual(earnings["bookings"][0]["artisan_net_kobo"], saved_payout)
+        self.assertEqual(earnings["balances"]["lifetime_earned_kobo"], saved_payout)
+
     def test_fixed_minimum_is_one_hundred_naira_per_booking(self):
         self.assertEqual(minimum_kobo(), 10_000)
         payment, release = self.reviewed_release(9_999)

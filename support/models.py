@@ -414,6 +414,27 @@ class SupportCaseEvent(models.Model):
         return f"{self.case.reference} • {self.action}"
 
 
+class SupportCaseReadReceipt(models.Model):
+    """Per-manager read cursor; support case content remains in its existing event thread."""
+
+    case = models.ForeignKey(
+        SupportCase, on_delete=models.CASCADE, related_name="read_receipts"
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="support_case_read_receipts"
+    )
+    read_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["case", "user"], name="support_case_read_user_uniq")
+        ]
+        indexes = [models.Index(fields=["user", "read_at"], name="support_read_user_time_idx")]
+
+    def __str__(self):
+        return f"{self.case.reference} read by {self.user_id}"
+
+
 class SupportStaffAssignment(models.Model):
     """Who was made customer-support staff, by whom, when, and until when.
 

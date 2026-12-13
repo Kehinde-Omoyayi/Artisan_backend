@@ -246,6 +246,7 @@ class PaymentInitializationTests(PaymentFixtureMixin, TestCase):
             scheduled_end=self.booking.scheduled_time_end, expires_at=self.booking.scheduled_time_start,
             status=Offer.Status.ACCEPTED, commission_rate="0.1000",
             platform_commission_kobo=200000, artisan_net_kobo=1800000,
+            customer_fee_kobo=15000,
         )
 
     def test_retry_with_the_same_key_after_a_rejected_attempt_works(self):
@@ -284,6 +285,30 @@ class PaymentInitializationTests(PaymentFixtureMixin, TestCase):
         artisan_client = APIClient()
         artisan_client.force_authenticate(self.artisan.user)
         self.assertEqual(artisan_client.post(self.url, {}, format="json", HTTP_IDEMPOTENCY_KEY="y").status_code, 404)
+
+    def test_checkout_uses_accepted_customer_fee_and_commission_snapshots_not_live_settings(self):
+        from manager.models import PlatformConfigVersion
+        from manager.services.config_engine import invalidate_cache
+
+        changed_at = timezone.now()
+        PlatformConfigVersion.objects.create(
+            key="fees.customer_fee_kobo", version=1, value=50000,
+            value_type="int", effective_from=changed_at,
+            note="Simulate a later manager customer-fee change",
+        )
+        PlatformConfigVersion.objects.create(
+            key="fees.commission_rate", version=1, value="0.2000",
+            value_type="decimal", effective_from=changed_at,
+            note="Simulate a later manager commission change",
+        )
+        invalidate_cache()
+        Booking.objects.filter(pk=self.booking.pk).update(status=Booking.Status.ACCEPTED)
+        payment = prepare_booking_payment(booking=self.booking)
+        self.assertEqual(payment.customer_fee_kobo, 15000)
+        self.assertEqual(payment.total_amount_kobo, 2_015_000)
+        self.assertEqual(str(payment.commission_rate), "0.1000")
+        self.assertEqual(payment.platform_commission_kobo, 200_000)
+        self.assertEqual(payment.artisan_payout_kobo, 1_800_000)
 
     def test_failed_payment_retry_uses_a_fresh_provider_reference(self):
         Booking.objects.filter(pk=self.booking.pk).update(status=Booking.Status.ACCEPTED)

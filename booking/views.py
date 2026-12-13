@@ -615,14 +615,15 @@ class BookingCancelView(APIView):
                 notes=serializer.validated_data["reason"],
             )
 
-            # A booking cancellation is history, not a risk event. Only a
-            # customer-initiated *payment* cancellation adds a risk point, and
-            # that is recorded by the payment workflow itself.
+            # Booking cancellations and payment cancellations are separate risk
+            # events. The customer is the authenticated cancellation actor here;
+            # the risk service assigns the configured 0.5 booking weight once.
             profile = record_booking_cancellation_history(
                 booking=booking,
                 reason_code=serializer.validated_data.get("reason_code", "OTHER"),
                 reason_text=serializer.validated_data["reason"],
                 request=request,
+                initiated_by="CUSTOMER",
             )
             suspended = False
 
@@ -647,8 +648,8 @@ class BookingCancelView(APIView):
             "risk_level": profile.risk_level,
             "account_suspended": suspended,
             "note": (
-                "Cancelling this booking does not add a risk point. Only cancelling "
-                "a payment adds one."
+                "A booking cancellation you initiate adds 0.5 risk point. A payment "
+                "cancellation you initiate adds 1 risk point."
             ),
         }
         return Response(response)

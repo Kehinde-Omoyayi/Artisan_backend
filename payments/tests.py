@@ -514,16 +514,20 @@ class PaymentFailureReasonTests(TestCase):
             booking=booking, customer=self.customer_user, artisan=self.artisan,
             reference="PAY-FAILED-1", status=EscrowPayment.Status.FAILED,
             failure_reason="Redirect URL is not a valid absolute URL.",
+            provider_status="internal_checkout_rejected",
             service_amount_kobo=2_500_000, total_amount_kobo=2_515_000,
             platform_commission_kobo=250_000, artisan_payout_kobo=2_250_000,
         )
 
-    def test_the_payer_is_told_what_the_provider_said(self):
+    def test_the_payer_gets_safe_payment_guidance_not_raw_provider_errors(self):
         client = APIClient()
         client.force_authenticate(user=self.customer_user)
         response = client.get(f"/api/v1/payments/{self.payment.id}/")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["failure_reason"], "Redirect URL is not a valid absolute URL.")
+        self.assertIn("contact support", response.data["failure_reason"])
+        self.assertNotIn("Redirect URL", response.data["failure_reason"])
+        self.assertNotIn("provider_status", response.data)
+        self.assertNotIn("internal_checkout_rejected", str(response.data))
 
     def test_the_artisan_is_not_shown_the_payout_pager_internals(self):
         client = APIClient()
@@ -1202,7 +1206,7 @@ class PaymentReceiptTests(TestCase):
         self.assertEqual(receipt["amounts"]["service"], 161.0)
         self.assertEqual(receipt["amounts"]["fee"], 3.22)
         self.assertEqual(receipt["method"], "Bank transfer")
-        self.assertEqual(receipt["provider_reference"], "1000042610311806")
+        self.assertNotIn("provider_reference", receipt)
         self.assertEqual(receipt["service"], "Plumbing")
         self.assertTrue(receipt["number"].startswith("AM-"))
 

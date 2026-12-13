@@ -1,5 +1,5 @@
 from decimal import Decimal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
@@ -42,9 +42,13 @@ from payments.models import EscrowPayment
 from promotions.models import PromotionPayment
 from reviews.models import PlatformFeedback
 
+from manager.models import BackgroundJob, Campaign, CampaignAudienceSnapshot, CampaignDelivery
+from manager.services import campaigns as manager_campaign_service
+from manager.services import jobs as manager_jobs_service
 from .permissions import ( ALL_SUPPORT_ROLES, SUPPORT_ADMIN, SUPPORT_AGENT, SUPPORT_FINANCE, SUPPORT_SUPERVISOR, 
-    SupportAgentPermission, SupportAdminPermission, SupportFinancePermission, SupportRolePermission, 
-    SupportSupervisorPermission, user_has_support_role, user_support_roles, )
+    SupportAgentPermission,
+    SupportSupervisorPermission, SupportAdminPermission, SupportFinancePermission, SupportRolePermission,
+    user_has_support_role, user_support_roles, )
 
 from .serializers import ( SupportAccessGrantSerializer, SupportAccessRequestSerializer, SupportAccessVerifySerializer,
     SupportStaffAssignSerializer, SupportStaffAssignmentSerializer, SupportStaffRemoveSerializer,
@@ -64,6 +68,158 @@ from .services import ( _refundable_amount_kobo, add_case_note, send_case_messag
     remove_support_staff, )
 
 User = get_user_model()
+
+
+class SupportMarketingCampaignListCreateView(APIView):
+    """Support-only access to the existing no-code campaign engine."""
+    permission_classes = [IsAuthenticated, SupportSupervisorPermission]
+
+    def get(self, request):
+        rows = Campaign.objects.order_by("-created_at")[:100]
+        return Response({"results": [
+            manager_campaign_service.analytics(row) | {
+                "body": row.body,
+                "subject": row.subject,
+                "cta_text": row.cta_text,
+                "cta_url": row.cta_url,
+                "channels": row.channels,
+                "audience_spec": row.audience_spec,
+                "created_at": row.created_at,
+                "scheduled_for": row.scheduled_for,
+                "approved_at": row.approved_at,
+            }
+            for row in rows
+        ]})
+
+    def post(self, request):
+        payload = request.data.copy()
+        audience = str(payload.get("audience") or "").strip().lower()
+        mapping = {"all_artisans": "all_artisans", "all_customers": "all_customers", "everyone": "everyone"}
+        if audience not in mapping:
+            raise ValidationError({"audience": "Choose All Artisans, All Customers or Everyone."})
+        payload["segment"] = mapping[audience]
+        try:
+            campaign = manager_campaign_service.create(user=request.user, payload=payload)
+        except manager_campaign_service.CampaignError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
+        return Response(manager_campaign_service.analytics(campaign), status=201)
+
+
+class SupportMarketingCampaignEstimateView(APIView):
+    permission_classes = [IsAuthenticated, SupportSupervisorPermission]
+    def post(self, request):
+        audience = str(request.data.get("audience") or "").strip().lower()
+        segment = {"all_artisans": "all_artisans", "all_customers": "all_customers", "everyone": "everyone"}.get(audience)
+        if not segment:
+            raise ValidationError({"audience": "Choose All Artisans, All Customers or Everyone."})
+        try:
+            return Response(manager_campaign_service.estimate({"segment": segment, "channels": request.data.get("channels") or ["IN_APP"]}))
+        except manager_campaign_service.CampaignError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
+
+
+class SupportMarketingCampaignActionView(APIView):
+    permission_classes = [IsAuthenticated, SupportSupervisorPermission]
+    def post(self, request, campaign_id, action):
+        campaign = get_object_or_404(Campaign, pk=campaign_id)
+        try:
+            if action == "submit":
+                if campaign.status != Campaign.Status.DRAFT:
+                    raise manager_campaign_service.CampaignError("Only a saved draft can be submitted for approval.")
+                campaign.status = Campaign.Status.PENDING_APPROVAL
+                campaign.save(update_fields=["status", "updated_at"])
+                result = manager_campaign_service.analytics(campaign)
+            elif action == "edit":
+                if campaign.status not in {Campaign.Status.DRAFT, Campaign.Status.PENDING_APPROVAL} or CampaignDelivery.objects.filter(campaign=campaign).exists():
+                    raise manager_campaign_service.CampaignError("Only an unsent draft or campaign awaiting approval can be edited.")
+                audience = str(request.data.get("audience") or "").strip().lower()
+                segment = {"all_artisans": "all_artisans", "all_customers": "all_customers", "everyone": "everyone"}.get(audience)
+                if not segment:
+                    raise ValidationError({"audience": "Choose All Artisans, All Customers or Everyone."})
+                title = str(request.data.get("title") or "").strip()[:140]
+                name = str(request.data.get("name") or title).strip()[:140]
+                body = str(request.data.get("body") or "").strip()
+                if len(title) < 3 or len(body) < 10:
+                    raise ValidationError({"detail": "The campaign title must contain at least 3 characters and the message at least 10."})
+                channels = [value for value in (request.data.get("channels") or ["IN_APP"]) if value in {"IN_APP", "EMAIL"}]
+                if not channels:
+                    raise ValidationError({"channels": "Choose In-app or Email."})
+                cta_url = str(request.data.get("cta_url") or "").strip()
+                if cta_url and not (cta_url.startswith("/") or cta_url.startswith("https://")):
+                    raise ValidationError({"cta_url": "Use a site path or HTTPS destination."})
+                counts = manager_campaign_service.estimate({"segment": segment, "channels": channels})
+                before = {"name": campaign.name, "title": campaign.title, "audience_spec": campaign.audience_spec, "channels": campaign.channels, "scheduled_for": campaign.scheduled_for.isoformat() if campaign.scheduled_for else None}
+                with transaction.atomic():
+                    campaign = Campaign.objects.select_for_update().get(pk=campaign.pk)
+                    if campaign.status not in {Campaign.Status.DRAFT, Campaign.Status.PENDING_APPROVAL} or CampaignDelivery.objects.filter(campaign=campaign).exists():
+                        raise manager_campaign_service.CampaignError("This campaign was already submitted or dispatched and can no longer be edited.")
+                    campaign.name = name
+                    campaign.title = title
+                    campaign.subject = str(request.data.get("subject") or "").strip()[:160]
+                    campaign.body = body
+                    campaign.cta_text = str(request.data.get("cta_text") or "").strip()[:60]
+                    campaign.cta_url = cta_url[:300]
+                    campaign.audience_spec = {"segment": segment}
+                    campaign.channels = channels
+                    campaign.audience_count = counts["eligible"]
+                    campaign.suppressed_count = counts["excluded"]
+                    campaign.invalid_contact_count = counts["invalid_contact"]
+                    scheduled = request.data.get("scheduled_for")
+                    if isinstance(scheduled, str) and scheduled.strip():
+                        from django.utils.dateparse import parse_datetime
+                        scheduled = parse_datetime(scheduled)
+                        if scheduled is None:
+                            raise ValidationError({"scheduled_for": "Enter a valid future schedule."})
+                        if timezone.is_naive(scheduled):
+                            scheduled = timezone.make_aware(scheduled, timezone.get_current_timezone())
+                        if scheduled <= timezone.now():
+                            raise ValidationError({"scheduled_for": "Scheduled delivery must be in the future."})
+                    else:
+                        scheduled = None
+                    campaign.scheduled_for = scheduled
+                    campaign.save()
+                    CampaignAudienceSnapshot.objects.create(campaign=campaign, estimated=counts["estimated"], eligible=counts["eligible"], opted_out=counts["opted_out"], invalid_contact=counts["invalid_contact"], recently_contacted=counts["recently_contacted"], spec=counts)
+                from core.services import create_audit_log
+                create_audit_log(action="SUPPORT_MARKETING_CAMPAIGN_EDITED", resource_type="CAMPAIGN", resource_id=str(campaign.pk), actor=request.user, metadata={"before": before, "after": {"name": campaign.name, "title": campaign.title, "audience_spec": campaign.audience_spec, "channels": campaign.channels, "scheduled_for": campaign.scheduled_for.isoformat() if campaign.scheduled_for else None}})
+                result = manager_campaign_service.analytics(campaign)
+            elif action == "approve":
+                manager_campaign_service.approve(user=request.user, campaign=campaign)
+                result = manager_campaign_service.analytics(campaign)
+            elif action == "send":
+                job = manager_campaign_service.queue_dispatch(user=request.user, campaign=campaign)
+                result = {"campaign": manager_campaign_service.analytics(campaign), "job": manager_jobs_service.status_payload(job)}
+            elif action == "retry":
+                if campaign.status not in {Campaign.Status.COMPLETED_WITH_FAILURES, Campaign.Status.FAILED}:
+                    raise manager_campaign_service.CampaignError("Only a campaign completed with failures can retry failed deliveries.")
+                with transaction.atomic():
+                    campaign = Campaign.objects.select_for_update().get(pk=campaign.pk)
+                    retry_count = CampaignDelivery.objects.filter(campaign=campaign, status=CampaignDelivery.Status.FAILED).update(status=CampaignDelivery.Status.QUEUED, error="")
+                    if not retry_count:
+                        raise manager_campaign_service.CampaignError("There are no failed deliveries to retry.")
+                    campaign.status = Campaign.Status.QUEUED
+                    campaign.save(update_fields=["status", "updated_at"])
+                    manager_jobs_service.enqueue(kind=BackgroundJob.Kind.CAMPAIGN_DISPATCH, payload={"campaign_id": str(campaign.pk)}, user=request.user, dedupe_key=f"campaign:{campaign.pk}:retry:{uuid4().hex[:16]}", queue="campaigns")
+                result = manager_campaign_service.analytics(campaign)
+            elif action == "cancel":
+                if campaign.status in {Campaign.Status.SENT, Campaign.Status.COMPLETED, Campaign.Status.COMPLETED_WITH_FAILURES, Campaign.Status.CANCELLED}:
+                    raise manager_campaign_service.CampaignError("This campaign can no longer be cancelled.")
+                with transaction.atomic():
+                    campaign = Campaign.objects.select_for_update().get(pk=campaign.pk)
+                    jobs = BackgroundJob.objects.filter(kind=BackgroundJob.Kind.CAMPAIGN_DISPATCH, dedupe_key=f"campaign:{campaign.pk}", status__in=[BackgroundJob.Status.QUEUED, BackgroundJob.Status.RUNNING])
+                    for job in jobs:
+                        manager_jobs_service.cancel(job, user=request.user)
+                    CampaignDelivery.objects.filter(campaign=campaign, status__in=[CampaignDelivery.Status.QUEUED, CampaignDelivery.Status.DISPATCHED]).update(status=CampaignDelivery.Status.SKIPPED, error="CAMPAIGN_CANCELLED")
+                    campaign.status = Campaign.Status.CANCELLED
+                    campaign.save(update_fields=["status", "updated_at"])
+                result = manager_campaign_service.analytics(campaign)
+            else:
+                raise ValidationError({"action": "Unsupported campaign action."})
+        except manager_campaign_service.CampaignError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
+        if action != "edit":
+            from core.services import create_audit_log
+            create_audit_log(action=f"SUPPORT_MARKETING_CAMPAIGN_{action.upper()}", resource_type="CAMPAIGN", resource_id=str(campaign.pk), actor=request.user, metadata={"status": campaign.status})
+        return Response(result, status=202 if action in {"send", "retry"} else 200)
 
 
 class SupportCapabilitiesView(APIView):
@@ -101,6 +257,7 @@ class SupportCapabilitiesView(APIView):
             "can_manage_roles": has_role({SUPPORT_ADMIN}),
             "can_view_finance": has_role({SUPPORT_FINANCE, SUPPORT_ADMIN}),
             "can_review_promotions": has_role({SUPPORT_AGENT, SUPPORT_SUPERVISOR, SUPPORT_ADMIN}),
+            "can_manage_marketing_campaigns": has_role({SUPPORT_SUPERVISOR, SUPPORT_ADMIN}),
             # Risk-point appeals are decided by the support team, not by finance.
             "can_manage_risk_points": has_role(
                 {SUPPORT_AGENT, SUPPORT_SUPERVISOR, SUPPORT_ADMIN}

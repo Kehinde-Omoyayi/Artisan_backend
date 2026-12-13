@@ -1,4 +1,5 @@
 import uuid
+from decimal import Decimal
 
 from django.conf import settings
 from django.db import models
@@ -19,15 +20,15 @@ class CustomerRiskProfile(models.Model):
         on_delete=models.CASCADE,
         related_name="risk_profile",
     )
-    # Points earned from qualifying customer-initiated payment cancellations in
-    # the rolling window. This is the raw, machine-derived figure.
-    event_points = models.PositiveSmallIntegerField(default=0)
+    # Points earned from qualifying customer-initiated payment and booking
+    # cancellations in the rolling window. Half-points are preserved.
+    event_points = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("0.00"))
     # Signed correction applied by customer support / an administrator after an
     # appeal. It survives every recomputation, so an adjustment can never be
     # silently wiped by the next cancellation (or by any page read).
-    manual_adjustment_points = models.SmallIntegerField(default=0)
+    manual_adjustment_points = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("0.00"))
     # Effective score, event_points + manual_adjustment_points clamped to 0..5.
-    cancellation_points = models.PositiveSmallIntegerField(default=0)
+    cancellation_points = models.DecimalField(max_digits=4, decimal_places=2, default=Decimal("0.00"))
     cancellation_count = models.PositiveIntegerField(default=0)
     eligible_booking_count = models.PositiveIntegerField(default=0)
     weighted_cancellation_rate = models.DecimalField(
@@ -73,8 +74,8 @@ class CustomerPaymentCancellationEvent(models.Model):
     can never add a second point for the same transaction, because the database
     row cannot exist twice.
 
-    These rows are the only source of risk points. Booking cancellations are
-    recorded separately (CustomerCancellationEvent) and are never scored.
+    Payment cancellations retain their 1.00-point weight. Customer booking
+    cancellations are recorded separately and contribute 0.50 points.
     """
 
     class Initiator(models.TextChoices):
@@ -152,9 +153,9 @@ class CustomerRiskAdjustment(models.Model):
     action = models.CharField(max_length=10, choices=Action.choices)
     # Effective score before and after, so the audit row is self-contained even
     # if the underlying events are later purged.
-    previous_points = models.PositiveSmallIntegerField()
-    new_points = models.PositiveSmallIntegerField()
-    delta = models.SmallIntegerField()
+    previous_points = models.DecimalField(max_digits=4, decimal_places=2)
+    new_points = models.DecimalField(max_digits=4, decimal_places=2)
+    delta = models.DecimalField(max_digits=5, decimal_places=2)
     reason = models.TextField()
     actor = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -195,12 +196,19 @@ class CustomerRiskAdjustment(models.Model):
 
 
 class CustomerCancellationEvent(models.Model):
-    """Booking cancellation history.
+    """One immutable booking-cancellation event with explicit initiator attribution.
 
-    Kept for support and administrative investigation. It is deliberately never
-    scored: a customer cancelling a booking is not a payment cancellation and
-    must never add a risk point.
+    Only customer-initiated booking cancellations score 0.5. Events initiated by
+    artisans, administrators, or the platform are retained for audit but score
+    zero. UNKNOWN is deliberately unscored rather than guessed from old records.
     """
+
+    class Initiator(models.TextChoices):
+        CUSTOMER = "CUSTOMER", "Customer"
+        ARTISAN = "ARTISAN", "Artisan"
+        ADMIN = "ADMIN", "Administrator"
+        SYSTEM = "SYSTEM", "Platform/system"
+        UNKNOWN = "UNKNOWN", "Unknown legacy attribution"
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     customer = models.ForeignKey(
         "home.CustomerProfile",
@@ -215,7 +223,8 @@ class CustomerCancellationEvent(models.Model):
     reason_code = models.CharField(max_length=50)
     reason_text = models.TextField(blank=True)
     severity = models.PositiveSmallIntegerField(default=0)
-    points = models.PositiveSmallIntegerField(default=0)
+    points = models.DecimalField(max_digits=4, decimal_places=2, default=Decimal("0.00"))
+    initiated_by = models.CharField(max_length=20, choices=Initiator.choices, default=Initiator.UNKNOWN)
     customer_attributable = models.BooleanField(default=False)
     requires_review = models.BooleanField(default=False)
     ip_hash = models.CharField(max_length=64, blank=True)

@@ -218,7 +218,7 @@ class ArtisanEarningsSummaryView(APIView):
 
     @extend_schema(
         tags=["Payments"], description="Artisan-scoped earning balances and paged release and transfer histories, in NGN kobo.",
-        parameters=[OpenApiParameter(n, OpenApiTypes.INT) for n in ("limit", "earnings_offset", "payouts_offset")],
+        parameters=[OpenApiParameter(n, OpenApiTypes.INT) for n in ("limit", "earnings_offset", "payouts_offset", "bookings_offset")],
         responses={200: OpenApiResponse(description="Earnings, payout balances and transfer history.")},
     )
     def get(self, request):
@@ -231,11 +231,23 @@ class ArtisanEarningsSummaryView(APIView):
             limit = int(request.query_params.get("limit", 10))
             earnings_offset = int(request.query_params.get("earnings_offset", 0))
             payouts_offset = int(request.query_params.get("payouts_offset", 0))
+            bookings_offset = int(request.query_params.get("bookings_offset", 0))
         except (ValueError, TypeError):
             raise ValidationError("The history limit and offsets must be integers.") from None
-        if not 1 <= limit <= 50 or not 0 <= earnings_offset <= 100_000 or not 0 <= payouts_offset <= 100_000:
+        if (
+            not 1 <= limit <= 50
+            or not 0 <= earnings_offset <= 100_000
+            or not 0 <= payouts_offset <= 100_000
+            or not 0 <= bookings_offset <= 100_000
+        ):
             raise ValidationError("Use limit 1–50 and offsets 0–100000.")
-        response = Response(summary(artisan, earnings_offset=earnings_offset, payouts_offset=payouts_offset, limit=limit))
+        response = Response(summary(
+            artisan,
+            earnings_offset=earnings_offset,
+            payouts_offset=payouts_offset,
+            bookings_offset=bookings_offset,
+            limit=limit,
+        ))
         response["Cache-Control"] = "no-store, private"
         return response
 
@@ -936,9 +948,9 @@ def _provider_error_response(*, verification_step=False, unknown=False):
         )
     else:
         detail = (
-            "Flutterwave could not complete bank verification just now. No payout details were saved. Please try again later."
+            "Account verification could not be completed just now. No payout details were saved. Please try again later."
             if unknown
-            else "Flutterwave could not verify this bank account. Check the bank and account number, then try again."
+            else "This bank account could not be verified. Check the bank and account number, then try again."
         )
     return Response({"detail": detail}, status=status.HTTP_503_SERVICE_UNAVAILABLE if unknown else status.HTTP_400_BAD_REQUEST)
 
@@ -1079,7 +1091,7 @@ class PayoutBankListView(APIView):
             banks = get_supported_nigerian_banks()
         except FlutterwaveUnknownError:
             return Response(
-                {"detail": "The supported-bank list is temporarily unavailable from Flutterwave."},
+                {"detail": "The supported-bank list is temporarily unavailable."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         except FlutterwaveError:
@@ -1335,7 +1347,7 @@ class ArtisanPayoutAccountView(APIView):
 
         if bank is None:
             raise ValidationError({
-                "bank_code": "Select a bank supported by Flutterwave."
+                "bank_code": "Select a bank from the supported list."
             })
 
         provider = FlutterwaveClient()
@@ -1604,7 +1616,7 @@ class ArtisanPayoutAccountView(APIView):
         ).data
 
         response_data["message"] = (
-            "Flutterwave verified the payout account and activated it. "
+            "The payout account was verified and activated. "
             "The details are locked from changes for 3 days."
         )
 
@@ -1802,7 +1814,7 @@ class ArtisanPayoutAccountStatusView(APIView):
                 bank = get_supported_bank(bank_code, banks)
                 if bank is None:
                     return Response(
-                        {"detail": "This bank is no longer supported by Flutterwave. Ask the artisan to select a supported bank."},
+                        {"detail": "This bank is no longer supported. Ask the artisan to select a bank from the supported list."},
                         status=status.HTTP_409_CONFLICT,
                     )
                 provider = FlutterwaveClient()
@@ -1961,7 +1973,7 @@ class ArtisanPayoutAccountStatusView(APIView):
                 ])
 
             response_data = ArtisanPayoutAccountSerializer(locked_account).data
-            response_data["message"] = "Flutterwave verified the payout account and the account has been activated."
+            response_data["message"] = "The payout account was verified and activated."
             return Response(response_data, status=status.HTTP_200_OK)
         finally:
             account_number = ""

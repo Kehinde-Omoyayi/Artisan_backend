@@ -563,7 +563,7 @@ def financial(user, params):
                 "pending_payment_kobo": metric("Pending payment value", _sum(pending, "total_amount_kobo"), unit="kobo",
                                                definition="Payments created but not yet confirmed. Never counted as revenue."),
                 "failed_payment_kobo": metric("Failed payment value", _sum(failed_in, "total_amount_kobo"), unit="kobo",
-                                              definition="Payments the provider reported as failed in range."),
+                                              definition="Payments marked as failed during payment verification in range."),
                 "refund_kobo": metric("Refund value", _sum(refunds_in, "amount_kobo"), unit="kobo",
                                       definition="Refunds completed at the provider in range."),
                 "chargeback_kobo": metric("Chargebacks", 0, unit="kobo",
@@ -589,7 +589,7 @@ def financial(user, params):
                 "advertising_revenue_kobo": metric("Advertising revenue", 0, unit="kobo",
                                                    definition="Reserved for standalone advertising packages; none sold yet."),
                 "processing_cost_kobo": metric("Payment processing cost", processing_cost, unit="kobo",
-                                               definition="Provider charges recorded in range (ledger account PAYMENT_PROCESSING)."),
+                                               definition="Payment processing charges recorded in range (ledger account PAYMENT_PROCESSING)."),
                 "net_revenue_kobo": metric("Net platform revenue", net_revenue, unit="kobo",
                                            definition="Commission + service fees + promotion revenue - refunds - processing cost."),
                 "average_transaction_kobo": metric("Average transaction", captured // paid_count if paid_count else 0,
@@ -603,7 +603,7 @@ def financial(user, params):
             },
             "definitions": [
                 ("Gross booking value", "Agreed price of every booking created in range, whether or not it was paid."),
-                ("Captured payments", "Provider-confirmed escrow holds. The only figure that counts as money collected."),
+                ("Captured payments", "Verified escrow holds. The only figure that counts as money collected."),
                 ("Recognised platform revenue", "Commission and service fees on captured payments, minus refunds."),
                 ("Escrow liability", "Customer money currently held. Owed either to an artisan or back to a customer."),
                 ("Pending payouts", "Released-but-unpaid amounts owed to artisans."),
@@ -658,7 +658,7 @@ def reconciliation_summary(rng):
         created_at__lt=timezone.now() - timedelta(hours=24),
     ).count()
     issues = [
-        {"key": "missing_provider_reference", "label": "Paid records without a provider reference", "count": missing_provider_ref,
+        {"key": "missing_provider_reference", "label": "Paid records without a payment transaction reference", "count": missing_provider_ref,
          "severity": "HIGH"},
         {"key": "amount_mismatch", "label": "Payments whose parts do not sum to the total", "count": amount_mismatch,
          "severity": "HIGH"},
@@ -677,8 +677,8 @@ def reconciliation_summary(rng):
         "range_end": rng.end.isoformat(),
         "issues": issues,
         "clean": all(item["count"] == 0 for item in issues),
-        "note": "Amounts come from internal records. Provider settlement files are not available in this deployment, "
-                "so provider-side reconciliation is limited to stored provider references and statuses.",
+        "note": "Amounts come from internal records. External settlement files are not available in this deployment, "
+                "so external reconciliation is limited to stored transaction references and statuses.",
     }
 
 
@@ -1307,12 +1307,13 @@ def marketing(user, params):
 
     def build():
         campaigns = Campaign.objects.all()
-        sent = campaigns.filter(status__in=[Campaign.Status.SENT, Campaign.Status.DISPATCHING])
+        sent = campaigns.filter(status__in=[Campaign.Status.SENT, Campaign.Status.DISPATCHING, Campaign.Status.COMPLETED, Campaign.Status.COMPLETED_WITH_FAILURES])
         deliveries = CampaignDelivery.objects.filter(created_at__gte=rng.start, created_at__lt=rng.end)
         by_status = {
             row["status"]: row["n"] for row in deliveries.values("status").annotate(n=Count("pk"))
         }
-        queued = by_status.get("QUEUED", 0)
+        queued = by_status.get("QUEUED", 0) + by_status.get("DISPATCHED", 0)
+        sending = by_status.get("SENDING", 0)
         sent_count = by_status.get("SENT", 0) + by_status.get("DELIVERED", 0)
         failed = by_status.get("FAILED", 0)
         skipped = by_status.get("SKIPPED", 0)
@@ -1333,6 +1334,7 @@ def marketing(user, params):
             },
             "delivery": {
                 "queued": queued,
+                "sending": sending,
                 "delivered": sent_count,
                 "failed": failed,
                 "suppressed": skipped,
@@ -1528,7 +1530,7 @@ def insights(user, params):
                 f"{failed_now} failed payments vs {failed_prev}",
                 growth(failed_now, failed_prev), "Payments",
                 "Counts escrow payments with status FAILED created in each range.",
-                "Check the payment provider status on the system health page before assuming a product problem.",
+                "Check payment processing status on the system health page before assuming a product problem.",
                 "HIGH", "/manager/health/", previous=failed_prev)
         refunds_now = SupportFinancialAction.objects.filter(status=SupportFinancialAction.Status.SUCCEEDED,
                                                            completed_at__gte=rng.start,

@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django import forms
 from django.contrib import admin
 
@@ -10,6 +12,7 @@ from .models import (
     CustomerRiskProfile,
 )
 from .services import risk_percentage
+from core.admin_registry import register_missing_project_models
 
 
 class CustomerRiskProfileForm(forms.ModelForm):
@@ -90,7 +93,7 @@ class CustomerRiskProfileAdmin(admin.ModelAdmin):
         if not change or not changed:
             super().save_model(request, obj, form, change)
             return
-        target = int(form.cleaned_data["manual_adjustment_points"])
+        target = Decimal(str(form.cleaned_data["manual_adjustment_points"]))
         # Route the change through the audited service so the admin panel and
         # the support endpoint behave identically: history preserved, audit row
         # written, customer notified.
@@ -99,7 +102,7 @@ class CustomerRiskProfileAdmin(admin.ModelAdmin):
             actor=request.user,
             action=CustomerRiskAdjustment.Action.SET,
             reason=reason,
-            points=max(0, min(5, obj.event_points + target)),
+            points=max(Decimal("0.00"), min(Decimal("5.00"), obj.event_points + target)),
         )
         obj.cancellation_points = profile.cancellation_points
         obj.risk_level = profile.risk_level
@@ -193,7 +196,7 @@ class CustomerRiskAdjustmentAdmin(admin.ModelAdmin):
 
 @admin.register(CustomerCancellationEvent)
 class CustomerCancellationEventAdmin(admin.ModelAdmin):
-    """Booking cancellation history — deliberately never scored."""
+    """Audited booking cancellation history, including initiator and weight."""
 
     list_display = (
         "customer",
@@ -201,9 +204,10 @@ class CustomerCancellationEventAdmin(admin.ModelAdmin):
         "reason_code",
         "severity",
         "points",
+        "initiated_by",
         "occurred_at",
     )
-    list_filter = ("reason_code", "customer_attributable", "requires_review")
+    list_filter = ("initiated_by", "reason_code", "customer_attributable", "requires_review")
     search_fields = ("customer__user__email", "booking__id", "reason_text")
     readonly_fields = (
         "customer",
@@ -212,6 +216,7 @@ class CustomerCancellationEventAdmin(admin.ModelAdmin):
         "reason_text",
         "severity",
         "points",
+        "initiated_by",
         "customer_attributable",
         "requires_review",
         "ip_hash",
@@ -250,3 +255,6 @@ class CustomerNetworkBlockAdmin(admin.ModelAdmin):
     list_filter = ("scope",)
     search_fields = ("ip_hash", "reason")
     readonly_fields = ("created_at", "updated_at")
+
+
+register_missing_project_models("risk")

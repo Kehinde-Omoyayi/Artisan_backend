@@ -17,22 +17,27 @@ from django.utils.translation import gettext as _
 from core.audit import audit_request_action
 from .generic import revoke_all_sessions, suspend_user, unsuspend_user
 from .models import *
+from core.admin_registry import SafeProjectModelAdmin, register_missing_project_models
 
 
 @admin.register(CustomerProfile)
 class CustomerProfileAdmin(admin.ModelAdmin):
-    list_display = ("user", "country", "state", "area", "created_at")
-    search_fields = ("user__email", "user__first_name", "user__last_name")
+    list_display = ("account_record", "country", "state", "area", "created_at")
+    search_fields = ("user__first_name", "user__last_name", "country", "state", "area")
     list_filter = ("country", "state", "gender")
     readonly_fields = ("created_at",)
+
+    @admin.display(description="Account record")
+    def account_record(self, obj):
+        return f"Customer #{obj.user_id}"
 
     def has_delete_permission(self, request, obj=None):
         return False
 
 
-admin.site.register(Service)
-admin.site.register(ServiceCategory)
-admin.site.register(ArtisanService)
+admin.site.register(Service, SafeProjectModelAdmin)
+admin.site.register(ServiceCategory, SafeProjectModelAdmin)
+admin.site.register(ArtisanService, SafeProjectModelAdmin)
 
 
 @admin.register(Locations)
@@ -46,7 +51,7 @@ class LocationsAdmin(admin.ModelAdmin):
 class ArtisanProfileAdmin(admin.ModelAdmin):
     list_display = (
         "business_name",
-        "user",
+        "user_id",
         "profile_status",
         "is_archived",
         "archived_at",
@@ -62,7 +67,6 @@ class ArtisanProfileAdmin(admin.ModelAdmin):
 
     search_fields = (
         "business_name",
-        "user__email",
         "user__first_name",
         "user__last_name",
     )
@@ -271,7 +275,7 @@ class CustomUserAdmin(UserAdmin):
 
     fieldsets = (
         (None, {
-            "fields": ("email", "password")
+            "fields": ("email",)
         }),
         (_("Personal information"), {
             "fields": (
@@ -530,3 +534,7 @@ class CustomUserAdmin(UserAdmin):
                 )
 
         return response
+
+
+# Register all remaining concrete models owned by this application.
+register_missing_project_models("home")

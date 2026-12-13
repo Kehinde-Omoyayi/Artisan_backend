@@ -4,9 +4,22 @@ from django.conf import settings
 from django.test import SimpleTestCase
 
 from Artisan_platform.celery import app
+from promotions.tasks import initialize_promotion_payment
 
 
 class PromotionTaskProductionWiringTests(SimpleTestCase):
+    def test_promotion_payment_task_is_registered_with_the_project_celery_app(self):
+        app.loader.import_default_modules()
+        self.assertEqual(
+            initialize_promotion_payment.name,
+            "promotions.tasks.initialize_promotion_payment",
+        )
+        self.assertIn("promotions.tasks.initialize_promotion_payment", app.tasks)
+        self.assertEqual(
+            app.conf.task_routes["promotions.tasks.initialize_promotion_payment"]["queue"],
+            "payments",
+        )
+
     def test_periodic_reconciliation_is_registered_with_celery_beat(self):
         schedule = app.conf.beat_schedule
         self.assertIn("reconcile-promotion-campaigns-every-minute", schedule)

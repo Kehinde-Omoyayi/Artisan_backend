@@ -1,0 +1,48 @@
+ARTISAN MARKETPLACE
+PAYMENT CONFIRMATION
+
+PAYMENT SUCCESSFUL
+Hello {{ recipient_name|default:"there" }},
+
+Your payment was successfully verified by Artisan Marketplace.
+
+AMOUNT PAID: {{ receipt.amount_paid }}
+Status: {{ receipt.payment_status }}
+{{ receipt.payment_status_detail }}
+
+TRANSACTION DETAILS
+Receipt number: {{ receipt.receipt_number }}
+Payment reference: {{ receipt.payment_reference }}
+{% if receipt.transaction_id %}Transaction ID: {{ receipt.transaction_id }}
+{% endif %}{% if receipt.provider_reference %}Provider reference: {{ receipt.provider_reference }}
+{% endif %}Payment date: {{ receipt.payment_date }}
+Payment time: {{ receipt.payment_time }}
+{% if receipt.payment_method %}Payment method: {{ receipt.payment_method }}
+{% endif %}Currency: {{ receipt.currency }}
+Status: Successful
+
+{{ receipt.purchase_label }}
+{% if receipt.service_name %}Service: {{ receipt.service_name }}
+{% endif %}{% if receipt.service_description %}Description: {{ receipt.service_description }}
+{% endif %}{% if receipt.booking_reference %}Booking reference: {{ receipt.booking_reference }}
+{% endif %}{% if receipt.additional_order_reference %}Additional order: {{ receipt.additional_order_reference }}
+{% endif %}{% if receipt.artisan_name %}Artisan: {{ receipt.artisan_name }}
+{% endif %}{% if receipt.campaign_reference %}Campaign reference: {{ receipt.campaign_reference }}
+{% endif %}{% if receipt.promotion_type %}Promotion type: {{ receipt.promotion_type }}
+{% endif %}{% if receipt.promotion_target %}Target: {{ receipt.promotion_target }}
+{% endif %}{% if receipt.plan_name %}Plan: {{ receipt.plan_name }}
+{% endif %}
+PAYMENT BREAKDOWN
+{% for row in receipt.amount_rows %}{{ row.label }}: {{ row.amount }}
+{% endfor %}{{ receipt.total_label }}: {{ receipt.amount_paid }}
+{% if receipt.escrow_note %}
+{{ receipt.escrow_note }}
+{% endif %}
+{% if receipt.details_url %}View Payment Details: {{ receipt.details_url }}
+{% endif %}
+{% if receipt.support.support_email %}Support: {{ receipt.support.support_email }}
+{% elif receipt.support.site_url %}Artisan Marketplace: {{ receipt.support.site_url }}
+{% endif %}
+
+This is an automated payment receipt. Thank you for using Artisan Marketplace.
+A marketplace for artisan work in Nigeria.

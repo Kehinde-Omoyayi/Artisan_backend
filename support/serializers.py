@@ -399,6 +399,7 @@ class SupportCapabilitiesSerializer(serializers.Serializer):
     can_manage_roles = serializers.BooleanField()
     can_view_finance = serializers.BooleanField()
     can_review_promotions = serializers.BooleanField()
+    can_manage_marketing_campaigns = serializers.BooleanField()
     can_manage_risk_points = serializers.BooleanField()
 
 

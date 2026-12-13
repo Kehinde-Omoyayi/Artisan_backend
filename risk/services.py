@@ -54,37 +54,51 @@ def _risk_level(score):
     return "NORMAL"
 
 
+def _decimal_points(value):
+    try:
+        result = Decimal(str(value if value is not None else "0"))
+    except Exception:
+        result = Decimal("0")
+    return result if result.is_finite() else Decimal("0")
+
+
 def effective_points(event_points, manual_adjustment_points):
-    """Points shown to the customer: events plus any support correction."""
-    return max(0, min(SUSPENSION_SCORE, int(event_points) + int(manual_adjustment_points)))
+    """Points shown to the customer, preserving half-points exactly."""
+    score = _decimal_points(event_points) + _decimal_points(manual_adjustment_points)
+    return max(Decimal("0.00"), min(Decimal(str(SUSPENSION_SCORE)), score)).quantize(Decimal("0.01"))
 
 
 def risk_percentage(points):
-    """0/5 = 0%, 1/5 = 20% … 5/5 = 100%."""
-    return int(round(points * 100 / SUSPENSION_SCORE))
+    """Map the decimal 0..5 score to an integer percentage without losing halves."""
+    percent = (_decimal_points(points) * Decimal("100") / Decimal(str(SUSPENSION_SCORE)))
+    return int(percent.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _compute_profile(customer):
     cutoff = timezone.now() - timedelta(days=ROLLING_WINDOW_DAYS)
-    events = CustomerPaymentCancellationEvent.objects.filter(
+    payment_events = CustomerPaymentCancellationEvent.objects.filter(
         customer=customer,
+        initiated_by=CustomerPaymentCancellationEvent.Initiator.CUSTOMER,
+        occurred_at__gte=cutoff,
+    )
+    booking_events = CustomerCancellationEvent.objects.filter(
+        customer=customer,
+        initiated_by=CustomerCancellationEvent.Initiator.CUSTOMER,
         occurred_at__gte=cutoff,
     )
 
-    event_points = min(
-        SUSPENSION_SCORE,
-        int(events.aggregate(total=Sum("points"))["total"] or 0),
-    )
-    cancellation_count = events.count()
+    payment_points = _decimal_points(payment_events.aggregate(total=Sum("points"))["total"])
+    booking_points = _decimal_points(booking_events.aggregate(total=Sum("points"))["total"])
+    event_points = min(Decimal(str(SUSPENSION_SCORE)), payment_points + booking_points).quantize(Decimal("0.01"))
+    cancellation_count = payment_events.count()
+    booking_cancellation_count = booking_events.count()
 
     eligible_booking_count = customer.booking.filter(
         created_at__gte=cutoff,
         status__in=TERMINAL_BOOKING_STATUSES,
     ).count()
 
-    weighted_fraction = (
-        events.aggregate(total=Sum("points"))["total"] or 0
-    ) / Decimal("5")
+    weighted_fraction = event_points / Decimal("5")
     weighted_rate = Decimal("0")
     if eligible_booking_count:
         weighted_rate = (
@@ -103,6 +117,10 @@ def _compute_profile(customer):
     profile.weighted_cancellation_rate = weighted_rate
     profile.risk_level = _risk_level(points)
     profile.last_evaluated_at = timezone.now()
+    profile._payment_cancellation_count = cancellation_count
+    profile._booking_cancellation_count = booking_cancellation_count
+    profile._payment_cancellation_points = payment_points
+    profile._booking_cancellation_points = booking_points
     profile.save(
         update_fields=[
             "event_points",
@@ -313,17 +331,17 @@ def adjust_customer_risk_points(
         previous_points = profile.cancellation_points
 
         if action == CustomerRiskAdjustment.Action.ADD:
-            manual = profile.manual_adjustment_points + 1
+            manual = _decimal_points(profile.manual_adjustment_points) + Decimal("1.00")
         elif action == CustomerRiskAdjustment.Action.REMOVE:
-            manual = profile.manual_adjustment_points - 1
+            manual = _decimal_points(profile.manual_adjustment_points) - Decimal("1.00")
         elif action == CustomerRiskAdjustment.Action.RESET:
             # Wipe the whole score by cancelling out the event points too.
-            manual = -int(profile.event_points)
+            manual = -_decimal_points(profile.event_points)
         else:  # SET
             if points is None:
                 raise ValueError("A target score is required for a SET adjustment.")
-            target = max(0, min(SUSPENSION_SCORE, int(points)))
-            manual = target - int(profile.event_points)
+            target = max(Decimal("0.00"), min(Decimal(str(SUSPENSION_SCORE)), _decimal_points(points)))
+            manual = target - _decimal_points(profile.event_points)
 
         profile.manual_adjustment_points = manual
         profile.save(update_fields=["manual_adjustment_points", "updated_at"])
@@ -354,34 +372,46 @@ def adjust_customer_risk_points(
 
 
 def record_booking_cancellation_history(
-    *, booking, reason_code, reason_text, request=None
+    *, booking, reason_code, reason_text, request=None, initiated_by="UNKNOWN"
 ):
-    """Keep why a booking was cancelled, without ever scoring it.
+    """Persist one booking cancellation with real initiator attribution.
 
-    Support needs the customer's stated reason when they investigate a dispute.
-    A booking cancellation is not a payment cancellation, so it is history only:
-    points stay at zero and the account is never restricted because of it.
+    The booking's actual cancellation workflow must supply the actor. Legacy or
+    un-attributed records remain UNKNOWN and never receive a guessed half-point.
     """
+    from .models import CustomerCancellationEvent
+
     customer = booking.customer
-    CustomerCancellationEvent.objects.update_or_create(
+    initiator = str(initiated_by or "UNKNOWN").upper()
+    allowed = {choice for choice, _label in CustomerCancellationEvent.Initiator.choices}
+    if initiator not in allowed:
+        initiator = CustomerCancellationEvent.Initiator.UNKNOWN
+    customer_cancelled = initiator == CustomerCancellationEvent.Initiator.CUSTOMER
+    points = Decimal("0.50") if customer_cancelled else Decimal("0.00")
+    event, created = CustomerCancellationEvent.objects.get_or_create(
         booking=booking,
         defaults={
             "customer": customer,
-            "reason_code": reason_code,
-            "reason_text": reason_text,
+            "reason_code": str(reason_code or "OTHER")[:50],
+            "reason_text": reason_text or "",
             "severity": 0,
-            "points": 0,
-            "customer_attributable": False,
+            "points": points,
+            "initiated_by": initiator,
+            "customer_attributable": customer_cancelled,
             "requires_review": False,
             "ip_hash": "",
             "scheduled_time_start": booking.scheduled_time_start,
         },
     )
-    return _compute_profile(customer)
+    profile = _compute_profile(customer)
+    # Attach the event result to the returned profile for immediate API response
+    # serialization; the persisted event remains the source of truth.
+    profile._booking_event_created = created
+    return profile
 
 
-# Historical name: booking cancellations still flow through here, but they are
-# recorded as history and never scored.
+# Historical name retained for callers: customer-attributable booking events
+# carry the canonical 0.50-point weight.
 record_customer_cancellation = record_booking_cancellation_history
 
 

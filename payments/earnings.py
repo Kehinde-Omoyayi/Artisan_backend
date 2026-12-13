@@ -286,7 +286,7 @@ def individual_booking_rows(artisan, *, offset=0, limit=10):
     return result, len(records) > limit
     
 
-def summary(artisan, *, earnings_offset=0, payouts_offset=0, limit=10):
+def summary(artisan, *, earnings_offset=0, payouts_offset=0, bookings_offset=0, limit=10):
     today = timezone.localdate()
     month = {"completed_at__month": today.month, "completed_at__year": today.year}
     rows = earning_rows(artisan)
@@ -315,7 +315,7 @@ def summary(artisan, *, earnings_offset=0, payouts_offset=0, limit=10):
 
     earnings, more_earnings = _earnings_history(rows, earnings_offset, limit)
     payouts, more_payouts = _transfer_history(batches, legacy, payouts_offset, limit)
-    bookings, more_bookings = individual_booking_rows(artisan, offset=earnings_offset, limit=limit)
+    bookings, more_bookings = individual_booking_rows(artisan, offset=bookings_offset, limit=limit)
     return {
         "currency": "NGN", "minimum_payout_kobo": minimum_kobo(), "month_label": today.strftime("%B %Y"),
         # These backward compatible totals refer to completed bank transfers.
@@ -328,7 +328,7 @@ def summary(artisan, *, earnings_offset=0, payouts_offset=0, limit=10):
             "paid_kobo": get("PAID"), "failed_kobo": get("FAILED"), "on_hold_kobo": get("ON_HOLD"),
         },
         "earnings": earnings, "payouts": payouts, "bookings": bookings,
-        "next_bookings_offset": earnings_offset + limit if more_bookings else None,
+        "next_bookings_offset": bookings_offset + limit if more_bookings else None,
         "next_earnings_offset": earnings_offset + limit if more_earnings else None,
         "next_payouts_offset": payouts_offset + limit if more_payouts else None,
     }

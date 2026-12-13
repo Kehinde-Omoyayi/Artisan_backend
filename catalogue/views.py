@@ -22,32 +22,14 @@ def geography(request):
 
 @require_GET
 def geography_index(request):
-    """country -> states (~80 KB), with the file that holds each area list."""
-    import os
-
+    """Publish the complete canonical country/state index with a data version."""
     payload = sources.geography_index()
-
-    def _versioned(path):
-        # A content stamp per country file: when the data is republished the
-        # URL changes, so a browser holding the old copy fetches the new one
-        # instead of waiting out max-age. The index stores paths like
-        # "data/world-geography/x.json", relative to the catalogue folder
-        # (one level above DATA).
-        candidate = sources.DATA / path
-        if not candidate.is_file():
-            candidate = sources.DATA.parent / path
-        try:
-            stamp = str(int(os.path.getmtime(candidate)))
-        except (OSError, ValueError, TypeError):
-            stamp = ""
-        return (
-            "/api/v1/catalogue/geography/countries/"
-            + str(path).rsplit("/", 1)[-1].removesuffix(".json")
-            + ("/" if not stamp else f"/?v={stamp}")
-        )
-
+    version = sources.geography_version()
     files = {
-        country: _versioned(path)
+        country: (
+            f"/api/v1/catalogue/geography/countries/{str(path).rsplit('/', 1)[-1].removesuffix('.json')}/"
+            + (f"?v={version}" if version else "")
+        )
         for country, path in (payload.get("files") or {}).items()
     }
     response = JsonResponse({"countries": payload.get("countries") or {}, "files": files})
@@ -63,6 +45,36 @@ def geography_country(request, slug):
         return JsonResponse({"detail": "Not found."}, status=404)
     response = JsonResponse(payload)
     response["Cache-Control"] = "public, max-age=86400"
+    return response
+
+
+@require_GET
+def areas_search(request):
+    """Search the canonical geography catalogue without depending on personal saved locations."""
+    query = " ".join(str(request.GET.get("q") or "").split())[:80].casefold()
+    country_filter = " ".join(str(request.GET.get("country") or "").split())[:100].casefold()
+    state_filter = " ".join(str(request.GET.get("state") or "").split())[:100].casefold()
+    limit_raw = str(request.GET.get("limit") or "100")
+    try:
+        limit = max(1, min(int(limit_raw), 200))
+    except ValueError:
+        limit = 100
+    rows = []
+    total = 0
+    for country, states in sources.world_geography().items():
+        if country_filter and country.casefold() != country_filter:
+            continue
+        for state, areas in states.items():
+            if state_filter and state.casefold() != state_filter:
+                continue
+            for area in areas:
+                if query and query not in area.casefold():
+                    continue
+                total += 1
+                if len(rows) < limit:
+                    rows.append({"area": area, "state": state, "country": country})
+    response = JsonResponse({"count": total, "results": rows})
+    response["Cache-Control"] = "public, max-age=300"
     return response
 
 

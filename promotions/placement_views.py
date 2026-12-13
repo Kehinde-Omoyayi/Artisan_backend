@@ -391,10 +391,19 @@ class PromotionDiscoveryView(APIView):
             else:
                 _safe_selection_cache_set(key, [str(item["campaign"].pk) for item in selected], timeout=60)
 
+        from profiles.performance import completed_services_count_by_artisan
+
+        completed_services_by_artisan = completed_services_count_by_artisan(
+            candidate["campaign"].artisan_id for candidate in selected
+        )
+        serializer_context = {
+            "request": request,
+            "completed_services_by_artisan": completed_services_by_artisan,
+        }
         results = []
         for candidate in selected:
             campaign = candidate["campaign"]
-            row = dict(PromotionHomepageArtisanSerializer(campaign, context={"request": request}).data)
+            row = dict(PromotionHomepageArtisanSerializer(campaign, context=serializer_context).data)
             row.update({
                 "placement_type": PLACEMENT_TYPE_BY_CAMPAIGN[campaign.promotion_type],
                 "promotion_label": "Promoted",

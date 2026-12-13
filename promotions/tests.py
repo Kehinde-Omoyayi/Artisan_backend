@@ -1,3 +1,5 @@
+from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -650,6 +652,315 @@ class PromotionApplicationApiTests(TestCase):
         self.assertEqual(stale.status_code, 400, stale.data)
         self.assertEqual(PromotionPayment.objects.filter(campaign=campaign).count(), 1)
 
+    def test_checkout_dispatches_registered_task_to_payments_queue_and_persists_task_id(self):
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        task_id = "promotion-task-dispatch-test-001"
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id=task_id),
+        ) as publish:
+            _offer, response = self.start_promotion_checkout(
+                application, idempotency_key="promotion-task-dispatch-first"
+            )
+
+        self.assertEqual(response.status_code, 202, response.data)
+        payment = PromotionPayment.objects.get(pk=response.data["payment_id"])
+        publish.assert_called_once_with(
+            args=[str(payment.id)], task_id=task_id, queue="payments", retry=False
+        )
+        self.assertEqual(payment.initialization_task_id, task_id)
+        self.assertEqual(payment.initialization_dispatch_attempts, 1)
+        self.assertIsNotNone(payment.initialization_dispatched_at)
+        self.assertEqual(response.data["initialization_stage"], "TASK_QUEUED")
+        self.assertTrue(response.data["task_dispatched"])
+
+    def test_reused_stranded_pending_payment_is_republished_after_dispatch_lease(self):
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        first_task_id = "promotion-task-dispatch-stranded-001"
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id=first_task_id),
+        ):
+            _offer, first = self.start_promotion_checkout(
+                application, idempotency_key="promotion-task-dispatch-stranded-first"
+            )
+        self.assertEqual(first.status_code, 202, first.data)
+        payment = PromotionPayment.objects.get(pk=first.data["payment_id"])
+        payment.initialization_dispatched_at = timezone.now() - timedelta(minutes=10)
+        payment.initialization_worker_received_at = None
+        payment.initialization_worker_finished_at = None
+        payment.save(update_fields=[
+            "initialization_dispatched_at", "initialization_worker_received_at",
+            "initialization_worker_finished_at", "updated_at",
+        ])
+
+        retry_task_id = "promotion-task-dispatch-stranded-002"
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id=retry_task_id),
+        ) as publish:
+            _offer, retry_response = self.start_promotion_checkout(
+                application, idempotency_key="promotion-task-dispatch-stranded-retry"
+            )
+
+        self.assertEqual(retry_response.status_code, 202, retry_response.data)
+        self.assertEqual(retry_response.data["payment_id"], str(payment.id))
+        publish.assert_called_once_with(
+            args=[str(payment.id)], task_id=retry_task_id, queue="payments", retry=False
+        )
+        payment.refresh_from_db()
+        self.assertEqual(payment.initialization_dispatch_attempts, 2)
+        self.assertEqual(payment.initialization_task_id, retry_task_id)
+
+    def test_legacy_pending_payment_requires_provider_reconciliation_before_reinitialization(self):
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id="promotion-task-legacy-seed"),
+        ):
+            _offer, first = self.start_promotion_checkout(
+                application, idempotency_key="promotion-legacy-seed-checkout"
+            )
+        payment = PromotionPayment.objects.get(pk=first.data["payment_id"])
+        payment.initialization_reconciliation_required = True
+        payment.initialization_dispatch_error = "Legacy payment predates dispatch tracking."
+        payment.initialization_task_id = ""
+        payment.initialization_dispatched_at = None
+        payment.initialization_dispatch_started_at = None
+        payment.initialization_worker_received_at = None
+        payment.initialization_worker_finished_at = None
+        payment.save(update_fields=[
+            "initialization_reconciliation_required", "initialization_dispatch_error",
+            "initialization_task_id", "initialization_dispatched_at",
+            "initialization_dispatch_started_at", "initialization_worker_received_at",
+            "initialization_worker_finished_at", "updated_at",
+        ])
+
+        with patch("promotions.tasks.initialize_promotion_payment.apply_async") as publish:
+            _offer, retry_response = self.start_promotion_checkout(
+                application, idempotency_key="promotion-legacy-reconciliation-checkout"
+            )
+        self.assertEqual(retry_response.status_code, 202, retry_response.data)
+        self.assertEqual(retry_response.data["payment_id"], str(payment.id))
+        self.assertEqual(retry_response.data["initialization_stage"], "RECONCILIATION")
+        self.assertFalse(retry_response.data["task_dispatched"])
+        publish.assert_not_called()
+
+    def test_worker_does_not_reinitialize_legacy_payment_marked_for_reconciliation(self):
+        from promotions.tasks import initialize_promotion_payment
+
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id="promotion-legacy-worker-seed"),
+        ):
+            _offer, checkout = self.start_promotion_checkout(
+                application, idempotency_key="promotion-legacy-worker-seed-checkout"
+            )
+        payment = PromotionPayment.objects.get(pk=checkout.data["payment_id"])
+        payment.initialization_reconciliation_required = True
+        payment.initialization_task_id = ""
+        payment.initialization_worker_received_at = None
+        payment.initialization_worker_finished_at = None
+        payment.save(update_fields=[
+            "initialization_reconciliation_required", "initialization_task_id",
+            "initialization_worker_received_at", "initialization_worker_finished_at", "updated_at",
+        ])
+
+        with patch("promotions.tasks.FlutterwaveClient.initialize_promotion_payment") as initialize, patch(
+            "promotions.tasks.reconcile_promotion_payment_initialization.delay"
+        ) as reconcile:
+            result = initialize_promotion_payment.apply(
+                args=[str(payment.id)], task_id="legacy-message-already-in-broker", throw=True
+            ).get()
+
+        self.assertEqual(result["status"], "reconciliation_required")
+        initialize.assert_not_called()
+        reconcile.assert_called_once_with(str(payment.id))
+        payment.refresh_from_db()
+        self.assertIsNone(payment.initialization_worker_received_at)
+
+    def test_recent_pending_dispatch_is_not_duplicated_by_a_new_checkout_post(self):
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id="promotion-task-dispatch-recent"),
+        ) as first_publish:
+            _offer, first = self.start_promotion_checkout(
+                application, idempotency_key="promotion-task-dispatch-recent-first"
+            )
+        self.assertEqual(first.status_code, 202, first.data)
+        first_publish.assert_called_once()
+
+        with patch("promotions.tasks.initialize_promotion_payment.apply_async") as second_publish:
+            _offer, second = self.start_promotion_checkout(
+                application, idempotency_key="promotion-task-dispatch-recent-second"
+            )
+        self.assertEqual(second.status_code, 202, second.data)
+        self.assertEqual(second.data["payment_id"], first.data["payment_id"])
+        self.assertEqual(second.data["initialization_stage"], "TASK_QUEUED")
+        second_publish.assert_not_called()
+        self.assertEqual(PromotionPayment.objects.count(), 1)
+
+    def test_broker_publish_failure_is_not_reported_as_success_and_can_be_retried(self):
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            side_effect=ConnectionError("broker unavailable"),
+        ):
+            _offer, failed = self.start_promotion_checkout(
+                application, idempotency_key="promotion-task-dispatch-broker-failure"
+            )
+
+        self.assertEqual(failed.status_code, 503, failed.data)
+        self.assertEqual(failed.data["code"], "PROMOTION_PAYMENT_DISPATCH_FAILED")
+        payment = PromotionPayment.objects.get(pk=failed.data["payment_id"])
+        self.assertEqual(payment.status, PromotionPayment.Status.INITIALIZATION_PENDING)
+        self.assertIn("ConnectionError", payment.initialization_dispatch_error)
+        self.assertIsNone(payment.initialization_dispatched_at)
+
+        retry_task_id = "promotion-task-dispatch-after-broker-restored"
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id=retry_task_id),
+        ) as publish:
+            _offer, retried = self.start_promotion_checkout(
+                application, idempotency_key="promotion-task-dispatch-broker-retry"
+            )
+        self.assertEqual(retried.status_code, 202, retried.data)
+        self.assertEqual(retried.data["payment_id"], str(payment.id))
+        publish.assert_called_once()
+        payment.refresh_from_db()
+        self.assertEqual(payment.initialization_dispatch_attempts, 2)
+        self.assertEqual(payment.initialization_dispatch_error, "")
+
+    def test_worker_records_receipt_and_persists_valid_flutterwave_checkout_url(self):
+        from promotions.tasks import initialize_promotion_payment
+
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        task_id = "promotion-worker-execution-test-001"
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id=task_id),
+        ):
+            _offer, checkout = self.start_promotion_checkout(
+                application, idempotency_key="promotion-worker-execution-checkout"
+            )
+        payment = PromotionPayment.objects.get(pk=checkout.data["payment_id"])
+        gateway_response = {
+            "status": "success",
+            "data": {
+                "link": "https://checkout.flutterwave.com/pay/promotion-test",
+                "flw_ref": "FLW-PROMOTION-TEST",
+                "status": "created",
+            },
+        }
+        with patch(
+            "promotions.tasks.FlutterwaveClient.initialize_promotion_payment",
+            return_value=gateway_response,
+        ) as initialize:
+            task_result = initialize_promotion_payment.apply(
+                args=[str(payment.id)], task_id=task_id, throw=True
+            )
+
+        initialize.assert_called_once()
+        self.assertEqual(task_result.result["status"], "initialized")
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, PromotionPayment.Status.INITIALIZED)
+        self.assertEqual(
+            payment.authorization_url,
+            "https://checkout.flutterwave.com/pay/promotion-test",
+        )
+        self.assertEqual(payment.provider_reference, "FLW-PROMOTION-TEST")
+        self.assertIsNotNone(payment.initialization_worker_received_at)
+        self.assertIsNotNone(payment.initialization_worker_finished_at)
+
+    def test_checkout_returns_ready_if_worker_finishes_before_dispatch_response(self):
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        task_id = "promotion-worker-race-ready-001"
+
+        def publish_and_finish(*, args, task_id, queue, retry):
+            from promotions.tasks import initialize_promotion_payment
+            payment = PromotionPayment.objects.get(pk=args[0])
+            payment.initialization_task_id = task_id
+            payment.save(update_fields=["initialization_task_id", "updated_at"])
+            with patch(
+                "promotions.tasks.FlutterwaveClient.initialize_promotion_payment",
+                return_value={
+                    "status": "success",
+                    "data": {
+                        "link": "https://checkout.flutterwave.com/pay/race-ready",
+                        "flw_ref": "FLW-PROMOTION-RACE",
+                        "status": "created",
+                    },
+                },
+            ):
+                initialize_promotion_payment.apply(args=[str(payment.id)], task_id=task_id, throw=True)
+            return SimpleNamespace(id=task_id)
+
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            side_effect=publish_and_finish,
+        ):
+            _offer, response = self.start_promotion_checkout(
+                application, idempotency_key="promotion-worker-race-ready-checkout"
+            )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data["checkout_ready"])
+        self.assertEqual(response.data["initialization_stage"], "READY")
+        self.assertEqual(response.data["authorization_url"], "https://checkout.flutterwave.com/pay/race-ready")
+
+    def test_checkout_reports_worker_failure_as_payment_failure_not_broker_failure(self):
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+
+        def worker_failed(*, payment_id, request_id=""):
+            payment = PromotionPayment.objects.get(pk=payment_id)
+            payment.status = PromotionPayment.Status.FAILED
+            payment.failure_reason = "Provider initialization failed."
+            payment.save(update_fields=["status", "failure_reason", "updated_at"])
+            return {"accepted": False, "published": False, "stage": "FAILED"}
+
+        with patch(
+            "promotions.promotion_management_views._dispatch_promotion_payment_initialization",
+            side_effect=worker_failed,
+        ):
+            _offer, response = self.start_promotion_checkout(
+                application, idempotency_key="promotion-worker-failed-race-checkout"
+            )
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data["code"], "PROMOTION_PAYMENT_INITIALIZATION_FAILED")
+        self.assertNotEqual(response.data["code"], "PROMOTION_PAYMENT_DISPATCH_FAILED")
+
+    def test_payment_detail_get_does_not_dispatch_or_create_another_payment(self):
+        self.configure_promotion_plan()
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        with patch(
+            "promotions.tasks.initialize_promotion_payment.apply_async",
+            return_value=SimpleNamespace(id="promotion-task-read-only-get"),
+        ):
+            _offer, checkout = self.start_promotion_checkout(
+                application, idempotency_key="promotion-task-read-only-get-checkout"
+            )
+        payment_id = checkout.data["payment_id"]
+        self.client.force_authenticate(self.artisan_user)
+        with patch("promotions.tasks.initialize_promotion_payment.apply_async") as publish:
+            status_response = self.client.get(f"/api/v1/promotions/payments/{payment_id}/")
+        self.assertEqual(status_response.status_code, 200, status_response.data)
+        self.assertIn("initialization_stage", status_response.data)
+        publish.assert_not_called()
+        self.assertEqual(PromotionPayment.objects.filter(pk=payment_id).count(), 1)
+
     def test_trusted_flutterwave_verification_controls_paid_queue_and_is_idempotent(self):
         from promotions.campaign_services import recompute_inventory_schedule
 
@@ -709,6 +1020,40 @@ class PromotionApplicationApiTests(TestCase):
         duplicate = self.verify_promotion_payment(first_payment, "930001", expect_provider_lookup=False)
         self.assertEqual(duplicate["status"], PromotionPayment.Status.VERIFIED)
         self.assertEqual(PromotionCampaignAction.objects.filter(campaign=first_campaign, action=PromotionCampaignAction.ActionType.PAYMENT_VERIFIED).count(), 1)
+
+    def test_provider_transaction_id_must_match_the_id_used_for_verification(self):
+        self.configure_promotion_plan(duration_days=7)
+        application = self.approve_promotion_application(promotion_type="AREA", target=self.ikeja)
+        _, checkout = self.start_promotion_checkout(
+            application, idempotency_key="promotion-provider-transaction-id-mismatch"
+        )
+        payment = PromotionPayment.objects.get(pk=checkout.data["payment_id"])
+        from promotions.tasks import verify_promotion_payment
+
+        mismatched_provider_result = {
+            "status": "success",
+            "data": {
+                "id": "991111",
+                "tx_ref": payment.reference,
+                "currency": payment.currency,
+                "amount": str(payment.amount_kobo / 100),
+                "status": "successful",
+                "flw_ref": "FLW-991111",
+            },
+        }
+        with patch(
+            "promotions.tasks.FlutterwaveClient.verify_transaction",
+            return_value=mismatched_provider_result,
+        ) as verify:
+            result = verify_promotion_payment.run(str(payment.id), "991110")
+
+        verify.assert_called_once_with("991110")
+        payment.refresh_from_db()
+        campaign = PromotionCampaign.objects.get(pk=payment.campaign_id)
+        self.assertEqual(result["status"], "review_required")
+        self.assertEqual(payment.status, PromotionPayment.Status.REVIEW_REQUIRED)
+        self.assertEqual(campaign.status, PromotionCampaign.Status.PAYMENT_REVIEW)
+        self.assertIsNone(campaign.payment_verified_at)
 
     def test_pause_and_restore_preserve_remaining_time_without_jumping_paid_queue(self):
         from promotions.campaign_services import pause_or_restore_or_revoke_campaign, recompute_inventory_schedule
@@ -1011,6 +1356,74 @@ class PromotionApplicationApiTests(TestCase):
         )
         self.assertEqual(denied.status_code, 403)
         self.assertEqual(PromotionPlan.objects.get(pk=plan.id).price_kobo, 325000)
+
+    def test_manager_can_create_each_geographical_inventory_type_from_the_catalogue(self):
+        from home.models import CustomUser
+
+        manager = CustomUser.objects.create_user(
+            email="promotion-inventory-manager@example.test",
+            first_name="Inventory",
+            last_name="Manager",
+            password="StrongPassword123!",
+            is_active=True,
+            is_staff=True,
+            is_superuser=True,
+        )
+        self.client.force_authenticate(manager)
+
+        cases = [
+            (
+                "INSTITUTION",
+                {"promotion_type": "INSTITUTION", "institution_id": str(self.institution.pk), "capacity": 9},
+                f"INSTITUTION:{self.institution.pk}",
+            ),
+            (
+                "AREA",
+                {"promotion_type": "AREA", "area_location_id": str(self.yaba.pk), "capacity": 12},
+                f"AREA:{self.yaba.pk}",
+            ),
+            (
+                "STATE",
+                {"promotion_type": "STATE", "state_country": "Nigeria", "state_name": "Ogun", "capacity": 4},
+                "STATE:nigeria:ogun",
+            ),
+        ]
+        for suffix, payload, target_key in cases:
+            response = self.client.post(
+                "/api/v1/promotions/management/inventories/",
+                payload,
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=f"promotion-inventory-create-{suffix.lower()}",
+            )
+            self.assertEqual(response.status_code, 201, response.data)
+            self.assertEqual(response.data["target_key"], target_key)
+            self.assertEqual(response.data["capacity"], payload["capacity"])
+            self.assertEqual(PromotionInventory.objects.filter(target_key=target_key).count(), 1)
+
+        duplicate = self.client.post(
+            "/api/v1/promotions/management/inventories/",
+            {"promotion_type": "AREA", "area_location_id": str(self.yaba.pk), "capacity": 15},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="promotion-inventory-create-area-duplicate",
+        )
+        self.assertEqual(duplicate.status_code, 400, duplicate.data)
+        self.assertEqual(PromotionInventory.objects.get(target_key=f"AREA:{self.yaba.pk}").capacity, 12)
+
+        audit = self.client.get("/api/v1/promotions/management/audit-events/")
+        self.assertEqual(audit.status_code, 200, audit.data)
+        created_events = [item for item in audit.data["results"] if item["action"] == "PROMOTION_INVENTORY_CREATED"]
+        self.assertEqual(len(created_events), 3)
+
+    def test_artisan_cannot_create_target_inventory(self):
+        self.client.force_authenticate(self.artisan_user)
+        response = self.client.post(
+            "/api/v1/promotions/management/inventories/",
+            {"promotion_type": "AREA", "area_location_id": str(self.ikeja.pk), "capacity": 10},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="promotion-inventory-artisan-denied",
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(PromotionInventory.objects.filter(target_key=f"AREA:{self.ikeja.pk}").exists())
 
     def test_promotion_reports_use_existing_support_case_flow_with_owner_and_public_visibility_checks(self):
         from promotions.campaign_services import recompute_inventory_schedule
@@ -1739,3 +2152,92 @@ class PromotionApplicationApiTests(TestCase):
         api_row = next(item for item in inventory_rows if item["id"] == str(first.inventory_id))
         self.assertEqual(api_row["active_count"], 1)
         self.assertEqual(api_row["remaining_capacity"], 1)
+
+    def test_state_target_uses_canonical_geography_without_a_saved_personal_location(self):
+        """State promotion applications must not depend on My Locations rows."""
+        from services.geography import canonical_state
+
+        self.assertEqual(
+            canonical_state("Nigeria", "Kano"),
+            {"country": "Nigeria", "state": "Kano"},
+        )
+        self.assertFalse(
+            Locations.objects.filter(country__iexact="Nigeria", state__iexact="Kano").exists()
+        )
+
+        self.client.force_authenticate(self.artisan_user)
+        payload = self.payload(
+            "STATE",
+            service_ids=[self.anywhere_offer.pk],
+        )
+        payload.update({"state_country": "Nigeria", "state_name": "Kano"})
+        with patch("promotions.services.notify_promotion_application_submitted"):
+            response = self.client.post(
+                "/api/v1/promotions/applications/",
+                payload,
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        application = PromotionApplication.objects.get(pk=response.data["id"])
+        self.assertEqual(application.state_country, "Nigeria")
+        self.assertEqual(application.state_name, "Kano")
+        self.assertFalse(
+            Locations.objects.filter(country__iexact="Nigeria", state__iexact="Kano").exists()
+        )
+
+    def test_verified_payment_on_commit_activates_and_publishes_available_placement(self):
+        """Payment verification should itself trigger the real placement scheduler."""
+        from promotions.campaign_services import recompute_inventory_schedule
+
+        self.configure_promotion_plan("AREA", duration_days=7)
+        inventory, _ = PromotionInventory.objects.get_or_create(
+            target_key=f"AREA:{self.ikeja.pk}",
+            defaults={
+                "promotion_type": "AREA",
+                "area_location": self.ikeja,
+                "target_label": str(self.ikeja),
+                "capacity": 1,
+            },
+        )
+        inventory.capacity = 1
+        inventory.save(update_fields=["capacity", "updated_at"])
+
+        application = self.approve_promotion_application(
+            promotion_type="AREA",
+            target=self.ikeja,
+        )
+        _, checkout = self.start_promotion_checkout(
+            application,
+            idempotency_key="promotion-auto-activation-public-placement",
+        )
+        self.assertEqual(checkout.status_code, 202, checkout.data)
+        payment = PromotionPayment.objects.get(pk=checkout.data["payment_id"])
+
+        with self.captureOnCommitCallbacks(execute=True):
+            result = self.verify_promotion_payment(payment, "930099")
+
+        self.assertEqual(result["status"], "verified")
+        campaign = PromotionCampaign.objects.get(pk=checkout.data["campaign_id"])
+        self.assertEqual(campaign.status, PromotionCampaign.Status.ACTIVE)
+        self.assertIsNotNone(campaign.started_at)
+        self.assertIsNotNone(campaign.expires_at)
+        self.assertEqual(campaign.verified_payment_id, payment.pk)
+        self.assertEqual(payment.__class__.objects.get(pk=payment.pk).status, PromotionPayment.Status.VERIFIED)
+
+        public = self.client.get(
+            "/api/v1/promotions/discovery/",
+            {
+                "country": "Nigeria",
+                "state": "Lagos",
+                "area": "Ikeja",
+                "category_name": "Home Repair",
+                "service_name": "Pipe Repair",
+            },
+        )
+        self.assertEqual(public.status_code, 200, public.data)
+        self.assertIn(
+            str(campaign.pk),
+            str(public.data),
+            "The verified campaign must be retrievable from its actual public placement API.",
+        )

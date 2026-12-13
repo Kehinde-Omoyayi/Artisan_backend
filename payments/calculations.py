@@ -1,8 +1,6 @@
 from decimal import Decimal, ROUND_HALF_UP
-from core.policies import ARTISAN_COMMISSION_RATE, CUSTOMER_FEE_KOBO, MAX_SERVICE_AMOUNT_KOBO
 
-
-def calculate_booking_money(service_amount_kobo: int, *, category_slug=None) -> dict:
+def calculate_booking_money(service_amount_kobo: int, *, category_slug=None, legacy_category_key=None) -> dict:
     """Authoritative pricing for one booking.
 
     Delegates to the versioned configuration engine. With an untouched
@@ -12,7 +10,7 @@ def calculate_booking_money(service_amount_kobo: int, *, category_slug=None) -> 
     if isinstance(service_amount_kobo, bool) or not isinstance(service_amount_kobo, int): raise ValueError("service_amount_kobo must be an integer.")
     if service_amount_kobo <= 0: raise ValueError("Service amount must be greater than zero.")
     from manager.services.fees import quote
-    return quote(service_amount_kobo, category_slug=category_slug)
+    return quote(service_amount_kobo, category_slug=category_slug, legacy_category_key=legacy_category_key)
 
 
 def assert_booking_money_invariants(values):

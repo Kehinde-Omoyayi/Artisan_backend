@@ -1,5 +1,7 @@
 from django.contrib import admin
 
+from core.admin_registry import register_missing_project_models
+
 from .models import (
     Conversation,
     ConversationAttachment,
@@ -163,3 +165,6 @@ class MediaPreservationHoldAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+register_missing_project_models("conversations")

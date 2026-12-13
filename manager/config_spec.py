@@ -6,7 +6,15 @@ turning on the configuration engine does not reprice anything.
 """
 from decimal import Decimal
 
+from django.conf import settings
+
 from core.policies import ARTISAN_COMMISSION_RATE, CUSTOMER_FEE_KOBO, MAX_SERVICE_AMOUNT_KOBO
+
+# Preserve the deployment's existing ceiling as the migration-time default;
+# after the first database version, the configuration engine is authoritative.
+DEFAULT_TRANSACTION_LIMIT_KOBO = int(
+    getattr(settings, "MAX_SERVICE_AMOUNT_KOBO", MAX_SERVICE_AMOUNT_KOBO)
+)
 
 SENSITIVE = "sensitive"
 OPERATIONAL = "operational"
@@ -17,9 +25,14 @@ class ConfigError(ValueError):
 
 
 def _int(value, spec):
+    if isinstance(value, bool):
+        raise ConfigError("Enter a whole number.")
     try:
-        number = int(value)
-    except (TypeError, ValueError):
+        parsed = Decimal(str(value))
+        if not parsed.is_finite() or parsed != parsed.to_integral_value():
+            raise ConfigError("Enter a whole number.")
+        number = int(parsed)
+    except (TypeError, ValueError, ArithmeticError):
         raise ConfigError("Enter a whole number.")
     if "min" in spec and number < spec["min"]:
         raise ConfigError(f"Must be at least {spec['min']}.")
@@ -33,13 +46,19 @@ def _decimal(value, spec):
         number = Decimal(str(value))
     except Exception:
         raise ConfigError("Enter a decimal number.")
+    if not number.is_finite():
+        raise ConfigError("Enter a finite decimal number.")
     if "min" in spec and number < Decimal(str(spec["min"])):
         raise ConfigError(f"Must be at least {spec['min']}.")
     if "max" in spec and number > Decimal(str(spec["max"])):
         raise ConfigError(f"Must be at most {spec['max']}.")
-    if "places" in spec and -number.as_tuple().exponent > spec["places"]:
+    try:
+        quantized = number.quantize(Decimal(1).scaleb(-spec.get("places", 4)))
+    except ArithmeticError:
+        raise ConfigError("The number is outside the supported precision range.")
+    if number != quantized:
         raise ConfigError(f"Use at most {spec['places']} decimal places.")
-    return str(number.quantize(Decimal(1).scaleb(-spec.get("places", 4))))
+    return str(quantized)
 
 
 def _choice(value, spec):
@@ -82,46 +101,55 @@ CONFIG_KEYS = {
         "description": "How the fee charged to the customer on top of the agreed price is calculated.",
         "type": "choice", "choices": ["FIXED", "PERCENTAGE", "COMBINED"], "default": "FIXED",
         "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "select", "unit": "calculation mode",
     },
     "fees.customer_fee_kobo": {
-        "label": "Fixed customer fee (kobo)",
+        "label": "Fixed customer fee (NGN)",
         "description": "Flat fee added to every booking when mode is FIXED or COMBINED.",
         "type": "int", "default": CUSTOMER_FEE_KOBO, "min": 0, "max": 5_000_000,
         "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "money_kobo", "unit": "NGN", "step": "0.01",
     },
     "fees.customer_fee_percent": {
         "label": "Percentage customer fee",
         "description": "Share of the agreed price added as a customer fee when mode is PERCENTAGE or COMBINED.",
         "type": "decimal", "default": "0", "min": 0, "max": "50", "places": 4,
         "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "percentage", "unit": "%", "step": "0.01",
     },
     "fees.min_fee_kobo": {
-        "label": "Minimum customer fee (kobo)",
+        "label": "Minimum customer fee (NGN)",
         "description": "Lower bound applied after calculation.", "type": "int", "default": 0,
         "min": 0, "max": 5_000_000, "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "money_kobo", "unit": "NGN", "step": "0.01",
     },
     "fees.max_fee_kobo": {
-        "label": "Maximum customer fee (kobo)",
+        "label": "Maximum customer fee (NGN)",
         "description": "Upper bound applied after calculation. 0 disables the cap.",
         "type": "int", "default": 0, "min": 0, "max": 50_000_000,
         "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "money_kobo", "unit": "NGN", "step": "0.01",
+        "zero_label": "No maximum",
     },
     "fees.commission_rate": {
         "label": "Platform commission rate",
         "description": "Share of the agreed price retained by the platform before artisan payout.",
         "type": "decimal", "default": str(ARTISAN_COMMISSION_RATE), "min": 0, "max": "0.5", "places": 4,
         "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "fraction_percentage", "unit": "%", "step": "0.01",
     },
     "fees.category_commission_overrides": {
         "label": "Category commission overrides",
-        "description": "Map of service category slug to commission rate; unlisted categories use the platform rate.",
+        "description": "Commission rate keyed by each service category's immutable pricing identifier. Unlisted categories use the platform rate.",
         "type": "json", "default": {}, "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "category_rates", "unit": "%", "step": "0.01",
     },
     "fees.transaction_limit_kobo": {
-        "label": "Maximum transaction value (kobo)",
+        "label": "Maximum transaction value (NGN)",
         "description": "Hard ceiling on a single booking's agreed price.",
-        "type": "int", "default": MAX_SERVICE_AMOUNT_KOBO, "min": 100_000, "max": 1_000_000_000_000,
+        "type": "int", "default": DEFAULT_TRANSACTION_LIMIT_KOBO, "min": 100_000, "max": 1_000_000_000_000,
         "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "money_kobo", "unit": "NGN", "step": "0.01",
     },
     # ---------------- Settlement ----------------
     "payouts.schedule": {
@@ -137,9 +165,10 @@ CONFIG_KEYS = {
         "category": SENSITIVE, "permission": "config.finance",
     },
     "payouts.withdrawal_min_kobo": {
-        "label": "Minimum withdrawal (kobo)",
+        "label": "Minimum withdrawal (NGN)",
         "description": "Smallest payout an artisan can request.", "type": "int", "default": 100_00,
         "min": 0, "max": 50_000_000, "category": SENSITIVE, "permission": "config.finance",
+        "input_type": "money_kobo", "unit": "NGN", "step": "0.01",
     },
     "refunds.window_days": {
         "label": "Refund window (days)",
@@ -243,15 +272,37 @@ def normalise(key, value):
         from decimal import InvalidOperation
 
         cleaned = {}
-        for slug, rate in coerced.items():
+        for category_key, rate in coerced.items():
+            stable_key = str(category_key).strip()
+            if not stable_key or len(stable_key) > 100:
+                raise ConfigError("Each category must have a valid stable category identifier.")
+            if stable_key in cleaned:
+                raise ConfigError(f"Duplicate category identifier: {stable_key}.")
             try:
                 numeric = Decimal(str(rate))
             except (InvalidOperation, TypeError, ValueError):
-                raise ConfigError(f"Rate for '{slug}' is not a number.")
-            if numeric < 0 or numeric > Decimal("0.5"):
-                raise ConfigError(f"Rate for '{slug}' must be between 0 and 0.5.")
-            cleaned[str(slug)[:80]] = str(numeric.quantize(Decimal("0.0001")))
+                raise ConfigError(f"Rate for '{stable_key}' is not a number.")
+            if not numeric.is_finite() or numeric < 0 or numeric > Decimal("0.5"):
+                raise ConfigError(f"Rate for '{stable_key}' must be between 0 and 0.5 (0% to 50%).")
+            cleaned[stable_key] = str(numeric.quantize(Decimal("0.0001")))
+        if len(cleaned) > 500:
+            raise ConfigError("Too many category overrides were submitted.")
+        # New values use immutable ServiceCategory.pricing_id UUIDs. Preserve
+        # known historical keys only when they already exist in the saved mapping.
+        from home.models import ServiceCategory
+        valid_ids = {str(value) for value in ServiceCategory.objects.values_list("pricing_id", flat=True)}
+        from manager.services.config_engine import current_uncached
+        current_existing = current_uncached("fees.category_commission_overrides") or {}
+        unknown = set(cleaned) - valid_ids - set(current_existing or {})
+        if unknown:
+            raise ConfigError("Unknown service category identifier(s): " + ", ".join(sorted(unknown)[:5]))
         return cleaned
+    if key in {"fees.min_fee_kobo", "fees.max_fee_kobo"}:
+        from manager.services.config_engine import current_uncached
+        minimum = int(coerced) if key == "fees.min_fee_kobo" else int(current_uncached("fees.min_fee_kobo"))
+        maximum = int(current_uncached("fees.max_fee_kobo")) if key == "fees.min_fee_kobo" else int(coerced)
+        if maximum and minimum > maximum:
+            raise ConfigError("The minimum customer fee cannot exceed the maximum fee. Set the maximum to 0 for no cap.")
     if key == "platform.payment_methods":
         allowed = {"CARD", "BANK_TRANSFER"}
         chosen = [str(item) for item in coerced if str(item) in allowed]

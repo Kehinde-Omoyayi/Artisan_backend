@@ -14,6 +14,13 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from pathlib import Path
+import re
+
+from services.geography import (
+    world_geography as _canonical_world_geography,
+    canonical_location as _canonical_location,
+    canonical_state as _canonical_state,
+)
 
 DATA = Path(__file__).resolve().parent / "data"
 INSTITUTIONS = DATA / "institutions"
@@ -34,44 +41,54 @@ DEFAULTS = {
 
 @lru_cache(maxsize=1)
 def world_geography() -> dict:
-    """country -> {state: [areas]}, parsed once per process (~2 MB)."""
-    return json.loads((DATA / "world-geography.json").read_text(encoding="utf-8"))
+    """The single canonical geography dataset used across the marketplace."""
+    return _canonical_world_geography()
+
+
+def _country_slug(country: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(country or "").strip().casefold()).strip("-")
 
 
 def geography_index() -> dict:
-    """country -> [states], plus the per-country file for each area list."""
-    return json.loads((DATA / "world-geography-index.json").read_text(encoding="utf-8"))
+    """Return the complete country/state index from the canonical dataset."""
+    data = world_geography()
+    return {
+        "countries": {country: list(states.keys()) for country, states in data.items()},
+        "files": {
+            country: f"world-geography/{_country_slug(country)}.json"
+            for country in data
+        },
+    }
+
+
+def geography_version() -> str:
+    """Content version for the shared geography file used by every API view."""
+    path = Path(__file__).resolve().parent.parent / "services" / "data" / "world-geography.json"
+    try:
+        return str(int(path.stat().st_mtime))
+    except OSError:
+        return ""
 
 
 def country_areas(slug: str) -> dict:
-    """state -> [areas] for one country file ('' when the slug is unknown)."""
-    safe = "".join(ch for ch in str(slug or "") if ch.isalnum() or ch in "-_")[:80]
-    if not safe:
+    """Return the canonical state-to-area map for a country slug."""
+    safe = str(slug or "").strip().casefold()
+    if not safe or not re.fullmatch(r"[a-z0-9-]{1,80}", safe):
         return {}
-    path = DATA / "world-geography" / f"{safe}.json"
-    if not path.exists():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    for country, states in world_geography().items():
+        if _country_slug(country) == safe:
+            return states
+    return {}
 
 
 def canonical_location(country, state, area):
-    """Return the catalogue spelling for a valid country/state/locality triple."""
+    """Return canonical spelling for a valid country/state/locality triple."""
+    return _canonical_location(country, state, area)
 
-    def find(value, candidates):
-        key = str(value or "").strip().casefold()
-        return next((name for name in candidates if name.casefold() == key), None)
 
-    data = world_geography()
-    country = find(country, data)
-    if country is None:
-        return None
-    state = find(state, data[country])
-    if state is None:
-        return None
-    area = find(area, data[country][state])
-    if area is None:
-        return None
-    return {"country": country, "state": state, "area": area}
+def canonical_state(country, state):
+    """Return canonical spelling for a state in the global catalogue."""
+    return _canonical_state(country, state)
 
 
 # --------------------------------------------------------------------------

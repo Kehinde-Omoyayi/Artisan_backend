@@ -24,6 +24,30 @@ from services.serializers import ArtisanServiceSerializer
 logger = logging.getLogger(__name__)
 
 
+class ArtisanBookingPerformanceSerializerMixin:
+    """Expose booking lifecycle rates from the current booking records."""
+
+    def _artisan_booking_performance(self, obj):
+        cache = getattr(self, "_artisan_booking_performance_cache", None)
+        if cache is None:
+            cache = self._artisan_booking_performance_cache = {}
+        if obj.pk not in cache:
+            from .performance import artisan_booking_performance
+
+            cache[obj.pk] = artisan_booking_performance(obj)
+        return cache[obj.pk]
+
+    def get_completion_rate(self, obj):
+        return self._artisan_booking_performance(obj)["completion_rate"]
+
+    def get_cancellation_rate(self, obj):
+        return self._artisan_booking_performance(obj)["cancellation_rate"]
+
+    def get_completed_services_count(self, obj):
+        """Lifetime count of unique bookings in the authoritative COMPLETED state."""
+        return int(self._artisan_booking_performance(obj)["completed_count"] or 0)
+
+
 def _delete_unshared_profile_photo(storage, name, using=None):
     """Delete a photo only when no artisan or customer profile references its name."""
     if not storage or not name:
@@ -218,7 +242,7 @@ def _claims_number(stored, normalized):
 
 
 
-class ArtisanProfileSerializer(serializers.ModelSerializer):
+class ArtisanProfileSerializer(ArtisanBookingPerformanceSerializerMixin, serializers.ModelSerializer):
     email = serializers.EmailField(source="user.email", read_only=True)
     first_name = serializers.CharField(source="user.first_name")
     last_name = serializers.CharField(source="user.last_name")
@@ -250,8 +274,9 @@ class ArtisanProfileSerializer(serializers.ModelSerializer):
     average_rating = serializers.DecimalField(
         max_digits=3, decimal_places=2, read_only=True
     )
-    completion_rate = serializers.FloatField(read_only=True)
-    cancellation_rate = serializers.FloatField(read_only=True)
+    completion_rate = serializers.SerializerMethodField()
+    cancellation_rate = serializers.SerializerMethodField()
+    completed_services_count = serializers.SerializerMethodField()
     profile_status = serializers.CharField(read_only=True)
 
     nearest_institution = serializers.CharField(
@@ -289,6 +314,7 @@ class ArtisanProfileSerializer(serializers.ModelSerializer):
             "average_rating",
             "completion_rate",
             "cancellation_rate",
+            "completed_services_count",
             "profile_status",
         ]
         read_only_fields = [
@@ -297,6 +323,7 @@ class ArtisanProfileSerializer(serializers.ModelSerializer):
             "average_rating",
             "completion_rate",
             "cancellation_rate",
+            "completed_services_count",
             "profile_status",
         ]
 
@@ -547,7 +574,8 @@ class CustomerProfileSerializer(serializers.ModelSerializer):
     def get_cancellation_rate(self, obj) -> float:
         return float(self._risk_profile(obj).weighted_cancellation_rate)
 
-    def get_cancellation_risk_score(self, obj) -> int:
+    def get_cancellation_risk_score(self, obj):
+        # Decimal score preserves customer booking cancellation half-points.
         return self._risk_profile(obj).cancellation_points
 
     def get_cancellation_risk_max(self, obj) -> int:
@@ -637,7 +665,7 @@ class CustomerProfileSerializer(serializers.ModelSerializer):
         return instance
 
 
-class ArtisanDiscoverySerializer(serializers.ModelSerializer):
+class ArtisanDiscoverySerializer(ArtisanBookingPerformanceSerializerMixin, serializers.ModelSerializer):
     """Small public listing payload; professional links and biography stay off cards."""
 
     user_id = serializers.IntegerField(source="user.id", read_only=True)
@@ -650,6 +678,9 @@ class ArtisanDiscoverySerializer(serializers.ModelSerializer):
     available_anywhere = serializers.BooleanField(read_only=True)
     has_rating = serializers.SerializerMethodField()
     review_count = serializers.IntegerField(read_only=True, default=0)
+    completion_rate = serializers.SerializerMethodField()
+    cancellation_rate = serializers.SerializerMethodField()
+    completed_services_count = serializers.SerializerMethodField()
     is_promoted = serializers.BooleanField(read_only=True, default=False)
     promotion_campaign_id = serializers.UUIDField(
         source="_matched_promotion_campaign_id",
@@ -673,6 +704,9 @@ class ArtisanDiscoverySerializer(serializers.ModelSerializer):
             "average_rating",
             "has_rating",
             "review_count",
+            "completion_rate",
+            "cancellation_rate",
+            "completed_services_count",
             "available_anywhere",
             "verification_status",
             "services",
@@ -703,8 +737,8 @@ class ArtisanDiscoveryDetailSerializer(ArtisanDiscoverySerializer):
     """Full public profile payload; professional links are exposed only on detail."""
 
     bio = serializers.CharField(read_only=True)
-    completion_rate = serializers.FloatField(read_only=True)
-    cancellation_rate = serializers.FloatField(read_only=True)
+    completion_rate = serializers.SerializerMethodField()
+    cancellation_rate = serializers.SerializerMethodField()
     profile_status = serializers.CharField(read_only=True)
     social_media_1_platform = serializers.CharField(read_only=True)
     social_media_1_platform_label = serializers.CharField(

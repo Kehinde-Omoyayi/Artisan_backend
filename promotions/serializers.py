@@ -5,6 +5,7 @@ from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from home.models import ArtisanService, Institution, Locations
+from services.geography import canonical_state
 from .eligibility import promotion_eligibility
 from .models import (
     PromotionApplication,
@@ -105,11 +106,12 @@ class PromotionApplicationSubmissionSerializer(serializers.Serializer):
                 target_errors["state_name"] = "Select a supported state or region."
             if institution is not None or area_location is not None:
                 target_errors["target"] = "State Promotion accepts only a country and state target."
-            if state_country and state_name and not Locations.objects.filter(
-                country=state_country,
-                state=state_name,
-            ).exists():
-                target_errors["state_name"] = "Select a state that exists in the supported location catalogue for that country."
+            canonical_target = canonical_state(state_country, state_name) if state_country and state_name else None
+            if state_country and state_name and canonical_target is None:
+                target_errors["state_name"] = "Select a state from the complete supported geographical catalogue."
+            elif canonical_target:
+                state_country = canonical_target["country"]
+                state_name = canonical_target["state"]
         else:
             if institution is not None or area_location is not None or state_country or state_name:
                 target_errors["target"] = "Homepage Feature does not use a geographical target."
@@ -152,7 +154,8 @@ class PromotionApplicationSubmissionSerializer(serializers.Serializer):
                         "service_ids": f"{offering.service.name} must be offered at the exact selected target or available anywhere.",
                     })
             elif promotion_type == PromotionApplication.PromotionType.STATE and (
-                offering.location.country != state_country or offering.location.state != state_name
+                offering.location.country.strip().casefold() != state_country.casefold()
+                or offering.location.state.strip().casefold() != state_name.casefold()
             ):
                 raise serializers.ValidationError({
                     "service_ids": f"{offering.service.name} must be offered in the exact selected country and state or available anywhere.",

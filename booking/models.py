@@ -213,6 +213,11 @@ class BookingAdditionalOffer(models.Model):
     revision = models.PositiveSmallIntegerField()
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="additional_order_offers_created")
     amount = models.DecimalField(max_digits=12, decimal_places=2)
+    # Financial snapshot is populated at acceptance and never recalculated at checkout.
+    customer_fee_kobo = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
+    commission_rate = models.DecimalField(max_digits=5, decimal_places=4, null=True, blank=True, editable=False)
+    platform_commission_kobo = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
+    artisan_net_kobo = models.PositiveBigIntegerField(null=True, blank=True, editable=False)
     description = models.TextField(max_length=3000)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PROPOSED, db_index=True)
     accepted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="additional_order_offers_accepted")

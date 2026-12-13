@@ -12,8 +12,8 @@ from django.core.cache import cache
 logger = logging.getLogger(__name__)
 
 DISCOVERY_CACHE_TTL = 5 * 60
-_DISCOVERY_CACHE_VERSION_KEY = "artisan-discovery:cache-generation:v4"
-_DISCOVERY_CACHE_PREFIX = "artisan-discovery:results:v4"
+_DISCOVERY_CACHE_VERSION_KEY = "artisan-discovery:cache-generation:v5"
+_DISCOVERY_CACHE_PREFIX = "artisan-discovery:results:v5"
 
 
 def normalize_text(value, *, limit=160):
@@ -22,7 +22,7 @@ def normalize_text(value, *, limit=160):
 
 
 def _normalize_institution_id(value):
-    text = normalize_text(value, limit=64)
+    text = normalize_text(value, limit=100)
     if not text:
         return ""
     try:
@@ -100,7 +100,7 @@ def discovery_cache_key(request, paginator, *, default_ordering):
     host = f"{request.scheme}://{request.get_host()}"
     payload = {
         "generation": generation,
-        "eligibility": "active-verified-organic-results-separate-promotions-v4",
+        "eligibility": "active-verified-organic-results-separate-promotions-v5",
         "filters": filters,
         "limit": limit,
         "offset": offset,

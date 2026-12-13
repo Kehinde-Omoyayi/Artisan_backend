@@ -13,8 +13,8 @@ NETWORK_BLOCK_ESCALATED_DAYS = getattr(settings, "NETWORK_BLOCK_ESCALATED_DAYS",
 NETWORK_BLOCK_SHARED_CUSTOMER_LIMIT = getattr(settings, "NETWORK_BLOCK_SHARED_CUSTOMER_LIMIT", 3)
 NETWORK_MULTI_ACCOUNT_ESCALATION = getattr(settings, "NETWORK_MULTI_ACCOUNT_ESCALATION", 2)
 
-# A qualifying customer-initiated payment cancellation costs exactly one point
-# on a 0..5 scale. Booking cancellations are never scored.
+# Payment cancellations retain their existing one-point weight. Customer booking
+# cancellations are scored separately at one-half point in risk.services.
 PAYMENT_CANCELLATION_POINTS = int(
     getattr(settings, "PAYMENT_CANCELLATION_RISK_POINTS", 1)
 )

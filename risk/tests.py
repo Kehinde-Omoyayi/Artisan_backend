@@ -1,4 +1,5 @@
 from datetime import timedelta
+from decimal import Decimal
 
 from django.test import TestCase
 from django.utils import timezone
@@ -98,7 +99,7 @@ class CustomerCancellationRiskTests(TestCase):
         )
         self.assertEqual(points, 0)
 
-    def test_booking_cancellation_is_history_and_adds_no_risk_point(self):
+    def test_customer_booking_cancellation_adds_half_a_risk_point(self):
         booking = self.make_booking(hours_until_start=48)
         self.client.force_authenticate(self.user)
         response = self.client.post(
@@ -108,17 +109,126 @@ class CustomerCancellationRiskTests(TestCase):
             HTTP_IDEMPOTENCY_KEY="risk-booking-cancel",
         )
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data["cancellation_risk"]["score"], 0)
+        self.assertEqual(response.data["cancellation_risk"]["score"], Decimal("0.50"))
+        self.assertEqual(response.data["cancellation_risk"]["percentage"], 10)
         self.assertFalse(response.data["cancellation_risk"]["account_suspended"])
 
         from .services import get_customer_risk_profile
 
         profile = get_customer_risk_profile(self.customer)
-        self.assertEqual(profile.cancellation_points, 0)
-        self.assertEqual(profile.event_points, 0)
+        self.assertEqual(profile.cancellation_points, Decimal("0.50"))
+        self.assertEqual(profile.event_points, Decimal("0.50"))
         self.assertEqual(profile.risk_level, "NORMAL")
+        event = CustomerCancellationEvent.objects.get(booking=booking)
+        self.assertEqual(event.initiated_by, "CUSTOMER")
+        self.assertEqual(event.points, Decimal("0.50"))
         self.user.refresh_from_db()
         self.assertTrue(self.user.is_active)
+
+    def test_booking_cancellation_event_is_idempotent(self):
+        from .services import get_customer_risk_profile, record_booking_cancellation_history
+
+        booking = self.make_booking(hours_until_start=48)
+        first = record_booking_cancellation_history(
+            booking=booking, reason_code="OTHER", reason_text="Customer requested cancellation.",
+            initiated_by="CUSTOMER",
+        )
+        replay = record_booking_cancellation_history(
+            booking=booking, reason_code="OTHER", reason_text="Retry.",
+            initiated_by="ADMIN",
+        )
+        event = CustomerCancellationEvent.objects.get(booking=booking)
+        self.assertEqual(event.initiated_by, "CUSTOMER")
+        self.assertEqual(event.points, Decimal("0.50"))
+        self.assertEqual(get_customer_risk_profile(self.customer).cancellation_points, Decimal("0.50"))
+
+    def test_three_customer_booking_cancellations_equal_one_and_a_half_points(self):
+        from .services import get_customer_risk_profile, record_booking_cancellation_history
+
+        for index in range(3):
+            booking = self.make_booking(hours_until_start=48)
+            record_booking_cancellation_history(
+                booking=booking, reason_code="OTHER", reason_text=f"Cancellation {index}",
+                initiated_by="CUSTOMER",
+            )
+        self.assertEqual(
+            get_customer_risk_profile(self.customer).cancellation_points,
+            Decimal("1.50"),
+        )
+
+    def test_non_customer_booking_cancellations_are_unscored(self):
+        from .services import get_customer_risk_profile, record_booking_cancellation_history
+
+        for actor in ("ARTISAN", "ADMIN", "SYSTEM", "UNKNOWN"):
+            booking = self.make_booking(hours_until_start=48)
+            record_booking_cancellation_history(
+                booking=booking, reason_code="OTHER", reason_text=f"Actor {actor}",
+                initiated_by=actor,
+            )
+        self.assertEqual(get_customer_risk_profile(self.customer).cancellation_points, Decimal("0.00"))
+        self.assertEqual(
+            set(CustomerCancellationEvent.objects.values_list("initiated_by", flat=True)),
+            {"ARTISAN", "ADMIN", "SYSTEM", "UNKNOWN"},
+        )
+        self.assertFalse(CustomerCancellationEvent.objects.filter(customer_attributable=True).exists())
+
+    def test_mixed_events_preserve_three_and_a_half_points_and_four_point_threshold(self):
+        from .services import get_customer_risk_profile, record_booking_cancellation_history, record_customer_payment_cancellation
+
+        for index in range(2):
+            booking = self.make_booking(hours_until_start=48)
+            payment = self.make_payment(booking)
+            record_customer_payment_cancellation(payment=payment, initiated_by="CUSTOMER")
+        for index in range(3):
+            booking = self.make_booking(hours_until_start=48)
+            record_booking_cancellation_history(
+                booking=booking, reason_code="OTHER", reason_text=f"Booking {index}",
+                initiated_by="CUSTOMER",
+            )
+        profile = get_customer_risk_profile(self.customer)
+        self.assertEqual(profile.cancellation_points, Decimal("3.50"))
+        from .services import risk_percentage
+        self.assertEqual(risk_percentage(profile.cancellation_points), 70)
+
+        booking = self.make_booking(hours_until_start=48)
+        record_booking_cancellation_history(
+            booking=booking, reason_code="OTHER", reason_text="Threshold booking.",
+            initiated_by="CUSTOMER",
+        )
+        profile = get_customer_risk_profile(self.customer)
+        self.assertEqual(profile.cancellation_points, Decimal("4.00"))
+        self.assertEqual(profile.risk_level, "REVIEW")
+
+    def test_two_payment_and_two_booking_cancellations_equal_three_points(self):
+        from .services import get_customer_risk_profile, record_booking_cancellation_history, record_customer_payment_cancellation
+
+        for index in range(2):
+            booking = self.make_booking(hours_until_start=48)
+            record_customer_payment_cancellation(
+                payment=self.make_payment(booking), initiated_by="CUSTOMER"
+            )
+        for index in range(2):
+            record_booking_cancellation_history(
+                booking=self.make_booking(hours_until_start=48),
+                reason_code="OTHER", reason_text=f"Booking {index}", initiated_by="CUSTOMER",
+            )
+        self.assertEqual(
+            get_customer_risk_profile(self.customer).cancellation_points,
+            Decimal("3.00"),
+        )
+
+    def test_booking_events_outside_rolling_window_are_not_counted(self):
+        from .services import get_customer_risk_profile, record_booking_cancellation_history
+
+        booking = self.make_booking(hours_until_start=48)
+        record_booking_cancellation_history(
+            booking=booking, reason_code="OTHER", reason_text="Old booking cancellation.",
+            initiated_by="CUSTOMER",
+        )
+        CustomerCancellationEvent.objects.filter(booking=booking).update(
+            occurred_at=timezone.now() - timedelta(days=91)
+        )
+        self.assertEqual(get_customer_risk_profile(self.customer).cancellation_points, Decimal("0.00"))
 
     def test_customer_payment_cancellation_adds_exactly_one_point(self):
         booking = self.make_booking(hours_until_start=48)

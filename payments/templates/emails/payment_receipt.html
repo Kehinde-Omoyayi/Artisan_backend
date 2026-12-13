@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>{{ subject }}</title>
+  <style>
+    @media only screen and (max-width:600px) {
+      .wrap { padding: 18px 10px !important; }
+      .content { padding: 24px 18px !important; }
+      .amount { font-size: 30px !important; }
+      .brand { padding: 18px !important; }
+    }
+  </style>
+</head>
+<body style="margin:0;padding:0;background:#f7f3ec;color:#493329;font-family:Arial,Helvetica,sans-serif;-webkit-text-size-adjust:100%;">
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;mso-hide:all;">Your payment was successfully verified. Receipt {{ receipt.receipt_number }}.</div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f7f3ec" style="width:100%;background:#f7f3ec;">
+    <tr><td align="center" class="wrap" style="padding:30px 14px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:620px;border:1px solid #e3d8ca;background:#fffdf9;">
+        <tr><td class="brand" bgcolor="#74432f" style="padding:22px 28px;background:#74432f;color:#fffaf1;">
+          <div style="font-size:18px;line-height:1.4;font-weight:700;letter-spacing:-.3px;">Artisan <span style="font-weight:400;">Market</span></div>
+          <div style="padding-top:5px;color:#ead8c8;font-size:11px;line-height:1.5;letter-spacing:1px;text-transform:uppercase;">Payment confirmation</div>
+        </td></tr>
+        <tr><td class="content" style="padding:30px 28px;">
+          <p style="margin:0 0 10px;color:#8b624b;font-size:10px;letter-spacing:1.3px;font-weight:700;text-transform:uppercase;">Payment successful</p>
+          <h1 style="margin:0 0 12px;color:#493329;font-family:Georgia,'Times New Roman',serif;font-size:28px;line-height:1.2;">Your payment is confirmed</h1>
+          <p style="margin:0 0 22px;color:#78685d;font-size:13px;line-height:1.7;">Hello {{ recipient_name|default:"there" }}, your payment has been successfully verified by Artisan Marketplace. Thank you for using our platform.</p>
+
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 24px;border:1px solid #e7ded3;background:#fbf8f2;">
+            <tr><td style="padding:18px 20px 8px;color:#76675b;font-size:10px;letter-spacing:1px;font-weight:700;text-transform:uppercase;">Amount paid</td></tr>
+            <tr><td class="amount" style="padding:0 20px 18px;color:#493329;font-size:36px;line-height:1.2;font-weight:700;">{{ receipt.amount_paid }}</td></tr>
+            <tr><td style="padding:11px 20px;border-top:1px solid #e7ded3;color:#236847;font-size:11px;font-weight:700;letter-spacing:.6px;">✓ &nbsp;PAID · {{ receipt.payment_status }}</td></tr>
+          </table>
+
+          <h2 style="margin:0 0 12px;color:#493329;font-size:14px;line-height:1.4;">Transaction details</h2>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;margin-bottom:24px;">
+            <tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Receipt number</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;font-weight:700;">{{ receipt.receipt_number }}</td></tr>
+            <tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Payment reference</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;font-weight:700;word-break:break-word;">{{ receipt.payment_reference }}</td></tr>
+            {% if receipt.transaction_id %}<tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Transaction ID</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;font-weight:700;">{{ receipt.transaction_id }}</td></tr>{% endif %}
+            {% if receipt.provider_reference %}<tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Provider reference</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;font-weight:700;">{{ receipt.provider_reference }}</td></tr>{% endif %}
+            <tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Payment date</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;">{{ receipt.payment_date }}</td></tr>
+            <tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Payment time</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;">{{ receipt.payment_time }}</td></tr>
+            {% if receipt.payment_method %}<tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Payment method</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;">{{ receipt.payment_method }}</td></tr>{% endif %}
+            <tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Currency</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;">{{ receipt.currency }}</td></tr>
+            <tr><td style="padding:9px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">Status</td><td align="right" style="padding:9px 0;border-bottom:1px solid #eee7df;color:#236847;font-size:12px;font-weight:700;">Successful</td></tr>
+          </table>
+
+          <h2 style="margin:0 0 12px;color:#493329;font-size:14px;line-height:1.4;">{{ receipt.purchase_label }}</h2>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;margin-bottom:20px;">
+            {% if receipt.service_name %}<tr><td style="padding:7px 0;color:#807064;font-size:12px;">Service</td><td align="right" style="padding:7px 0;color:#493329;font-size:12px;font-weight:700;">{{ receipt.service_name }}</td></tr>{% endif %}
+            {% if receipt.service_description %}<tr><td colspan="2" style="padding:7px 0;color:#625346;font-size:12px;line-height:1.6;">{{ receipt.service_description }}</td></tr>{% endif %}
+            {% if receipt.booking_reference %}<tr><td style="padding:7px 0;color:#807064;font-size:12px;">Booking reference</td><td align="right" style="padding:7px 0;color:#493329;font-size:12px;font-weight:700;word-break:break-word;">{{ receipt.booking_reference }}</td></tr>{% endif %}
+            {% if receipt.additional_order_reference %}<tr><td style="padding:7px 0;color:#807064;font-size:12px;">Additional order</td><td align="right" style="padding:7px 0;color:#493329;font-size:12px;font-weight:700;word-break:break-word;">{{ receipt.additional_order_reference }}</td></tr>{% endif %}
+            {% if receipt.artisan_name %}<tr><td style="padding:7px 0;color:#807064;font-size:12px;">Artisan</td><td align="right" style="padding:7px 0;color:#493329;font-size:12px;font-weight:700;">{{ receipt.artisan_name }}</td></tr>{% endif %}
+            {% if receipt.campaign_reference %}<tr><td style="padding:7px 0;color:#807064;font-size:12px;">Campaign reference</td><td align="right" style="padding:7px 0;color:#493329;font-size:12px;font-weight:700;word-break:break-word;">{{ receipt.campaign_reference }}</td></tr>{% endif %}
+            {% if receipt.promotion_type %}<tr><td style="padding:7px 0;color:#807064;font-size:12px;">Promotion type</td><td align="right" style="padding:7px 0;color:#493329;font-size:12px;">{{ receipt.promotion_type }}</td></tr>{% endif %}
+            {% if receipt.promotion_target %}<tr><td style="padding:7px 0;color:#807064;font-size:12px;">Target</td><td align="right" style="padding:7px 0;color:#493329;font-size:12px;">{{ receipt.promotion_target }}</td></tr>{% endif %}
+            {% if receipt.plan_name %}<tr><td style="padding:7px 0;color:#807064;font-size:12px;">Plan</td><td align="right" style="padding:7px 0;color:#493329;font-size:12px;">{{ receipt.plan_name }}</td></tr>{% endif %}
+          </table>
+
+          <h2 style="margin:0 0 10px;color:#493329;font-size:14px;line-height:1.4;">Payment breakdown</h2>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;margin-bottom:20px;">
+            {% for row in receipt.amount_rows %}<tr><td style="padding:8px 0;border-bottom:1px solid #eee7df;color:#807064;font-size:12px;">{{ row.label }}</td><td align="right" style="padding:8px 0;border-bottom:1px solid #eee7df;color:#493329;font-size:12px;">{{ row.amount }}</td></tr>{% endfor %}
+            <tr><td style="padding:12px 0;color:#493329;font-size:13px;font-weight:700;">{{ receipt.total_label }}</td><td align="right" style="padding:12px 0;color:#493329;font-size:13px;font-weight:700;">{{ receipt.amount_paid }}</td></tr>
+          </table>
+          {% if receipt.escrow_note %}<p style="margin:0 0 18px;padding:13px 15px;border-left:3px solid #9a6a4c;background:#f8f2e9;color:#625346;font-size:12px;line-height:1.7;">{{ receipt.escrow_note }}</p>{% endif %}
+          <p style="margin:0 0 20px;color:#625346;font-size:12px;line-height:1.7;">{{ receipt.payment_status_detail }}</p>
+          {% if receipt.details_url %}<p style="margin:0 0 22px;"><a href="{{ receipt.details_url }}" style="display:inline-block;padding:12px 18px;background:#74432f;color:#fffaf1;text-decoration:none;font-size:12px;font-weight:700;">View Payment Details</a></p>{% endif %}
+          <p style="margin:0;color:#88786c;font-size:11px;line-height:1.7;">This is an automated payment receipt. Keep it for your records. If you have a question about this transaction, {% if receipt.support.support_email %}contact <a href="mailto:{{ receipt.support.support_email }}" style="color:#74432f;">Artisan Marketplace Support</a>.{% elif receipt.support.site_url %}visit <a href="{{ receipt.support.site_url }}" style="color:#74432f;">Artisan Marketplace</a>.{% else %}use the support options available in your account.{% endif %}</p>
+        </td></tr>
+        <tr><td style="padding:18px 28px;border-top:1px solid #e7ded3;background:#f5efe6;color:#78685d;font-size:10px;line-height:1.7;">
+          <strong style="color:#74432f;">Artisan Marketplace</strong><br>
+          Thank you for using a marketplace for artisan work in Nigeria.<br>
+          This message was sent automatically after your payment was verified. Please do not reply directly to this email.
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>

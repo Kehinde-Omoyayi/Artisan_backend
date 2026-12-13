@@ -3,6 +3,7 @@ from rest_framework import serializers
 from django.conf import settings
 
 from .models import (
+    CustomerCancellationEvent,
     CustomerPaymentCancellationEvent,
     CustomerRiskAdjustment,
     CustomerRiskProfile,
@@ -36,6 +37,28 @@ class CustomerPaymentCancellationEventSerializer(serializers.ModelSerializer):
 
     def get_points_label(self, obj) -> str:
         return f"{obj.points}/5"
+
+
+class CustomerBookingCancellationEventSerializer(serializers.ModelSerializer):
+    """Customer-readable booking cancellation history with actor and weight."""
+
+    booking_reference = serializers.SerializerMethodField()
+    points_label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CustomerCancellationEvent
+        fields = [
+            "id", "booking_reference", "reason_code", "reason_text", "points",
+            "points_label", "initiated_by", "occurred_at",
+        ]
+        read_only_fields = fields
+
+    def get_booking_reference(self, obj) -> str:
+        return str(obj.booking_id)
+
+    def get_points_label(self, obj) -> str:
+        value = obj.points.normalize()
+        return f"{value}/5"
 
 
 class CustomerRiskAdjustmentSerializer(serializers.ModelSerializer):
@@ -86,6 +109,13 @@ class CustomerCancellationRiskSerializer(serializers.ModelSerializer):
     risk_percentage = serializers.SerializerMethodField()
     score_label = serializers.SerializerMethodField()
     payment_cancellations = serializers.SerializerMethodField()
+    booking_cancellations = serializers.SerializerMethodField()
+    payment_cancellation_count = serializers.SerializerMethodField()
+    booking_cancellation_count = serializers.SerializerMethodField()
+    payment_cancellation_points = serializers.SerializerMethodField()
+    booking_cancellation_points = serializers.SerializerMethodField()
+    event_points = serializers.DecimalField(max_digits=5, decimal_places=2, read_only=True)
+    manual_adjustment_points = serializers.DecimalField(max_digits=6, decimal_places=2, read_only=True)
     adjustments = serializers.SerializerMethodField()
 
     class Meta:
@@ -96,6 +126,12 @@ class CustomerCancellationRiskSerializer(serializers.ModelSerializer):
             "score_label",
             "risk_percentage",
             "cancellation_count",
+            "payment_cancellation_count",
+            "booking_cancellation_count",
+            "payment_cancellation_points",
+            "booking_cancellation_points",
+            "event_points",
+            "manual_adjustment_points",
             "eligible_booking_count",
             "weighted_cancellation_rate",
             "risk_level",
@@ -106,6 +142,7 @@ class CustomerCancellationRiskSerializer(serializers.ModelSerializer):
             "suspended_at",
             "suspension_reason",
             "payment_cancellations",
+            "booking_cancellations",
             "adjustments",
         ]
         read_only_fields = fields
@@ -126,7 +163,22 @@ class CustomerCancellationRiskSerializer(serializers.ModelSerializer):
         return risk_percentage(obj.cancellation_points)
 
     def get_score_label(self, obj) -> str:
-        return f"{obj.cancellation_points}/{self.get_max_points(obj)}"
+        score = obj.cancellation_points.normalize()
+        return f"{score}/{self.get_max_points(obj)}"
+
+    def get_payment_cancellation_count(self, obj) -> int:
+        return int(getattr(obj, "_payment_cancellation_count", obj.cancellation_count))
+
+    def get_booking_cancellation_count(self, obj) -> int:
+        return int(getattr(obj, "_booking_cancellation_count", 0))
+
+    def get_payment_cancellation_points(self, obj):
+        from decimal import Decimal
+        return getattr(obj, "_payment_cancellation_points", Decimal("0.00"))
+
+    def get_booking_cancellation_points(self, obj):
+        from decimal import Decimal
+        return getattr(obj, "_booking_cancellation_points", Decimal("0.00"))
 
     def get_payment_cancellations(self, obj):
         from datetime import timedelta
@@ -145,6 +197,20 @@ class CustomerCancellationRiskSerializer(serializers.ModelSerializer):
         )
         return CustomerPaymentCancellationEventSerializer(events, many=True).data
 
+    def get_booking_cancellations(self, obj):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        cutoff = timezone.now() - timedelta(days=self.get_rolling_window_days(obj))
+        events = (
+            CustomerCancellationEvent.objects.filter(
+                customer=obj.customer, occurred_at__gte=cutoff
+            )
+            .order_by("-occurred_at")[:50]
+        )
+        return CustomerBookingCancellationEventSerializer(events, many=True).data
+
     def get_adjustments(self, obj):
         adjustments = (
             CustomerRiskAdjustment.objects.filter(customer=obj.customer)
@@ -160,7 +226,7 @@ class SupportCustomerRiskAdjustSerializer(serializers.Serializer):
     ACTION_CHOICES = list(CustomerRiskAdjustment.Action.choices)
 
     action = serializers.ChoiceField(choices=ACTION_CHOICES)
-    points = serializers.IntegerField(min_value=0, max_value=5, required=False)
+    points = serializers.DecimalField(max_digits=3, decimal_places=2, min_value=0, max_value=5, required=False)
     reason = serializers.CharField(min_length=5, max_length=1000)
     case_id = serializers.IntegerField(required=False)
     notify_customer = serializers.BooleanField(default=True, required=False)

@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
 from datetime import date
 from decimal import Decimal
+import re
 
 from rest_framework import serializers
 
@@ -322,17 +323,60 @@ class UppercaseChoiceField(serializers.ChoiceField):
         return super().to_internal_value(data)
 
 
+_MARKETPLACE_EMAIL_PATTERN = re.compile(
+    r"(?<![\w.+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w.-])",
+    re.IGNORECASE,
+)
+_MARKETPLACE_PHONE_PATTERN = re.compile(r"(?<!\w)(?:\+?\d|\(\d)[\d\s().-]{7,}\d\)?(?!\w)")
+
+
+def _redact_marketplace_contact_details(value):
+    """Remove direct contact details typed into customer-visible free text.
+
+    Request descriptions remain useful to artisans, but must not become a way to
+    bypass the marketplace's private customer contact fields. A date, price, or
+    short reference is left intact; only email-shaped strings and 10–15 digit
+    phone-shaped sequences are redacted.
+    """
+    text = str(value or "")
+    text = _MARKETPLACE_EMAIL_PATTERN.sub("[email hidden]", text)
+
+    def redact_phone(match):
+        digits = re.sub(r"\D", "", match.group(0))
+        return "[phone hidden]" if 10 <= len(digits) <= 15 else match.group(0)
+
+    return _MARKETPLACE_PHONE_PATTERN.sub(redact_phone, text)
+
+
 class ArtisanMatchedServiceRequestSerializer(serializers.ModelSerializer):
-    """Public request details for an artisan whose active services match the request."""
+    """Privacy-safe request details for artisan matching and marketplace discovery."""
 
     age_seconds = serializers.SerializerMethodField()
+    can_respond = serializers.SerializerMethodField()
+    description = serializers.SerializerMethodField()
+    additional_details = serializers.SerializerMethodField()
+    preferred_time_note = serializers.SerializerMethodField()
 
     def get_age_seconds(self, obj):
         from django.utils import timezone
 
         return max(0, int((timezone.now() - obj.created_at).total_seconds()))
 
-    category_name = serializers.CharField(source="category.name", read_only=True)
+    def get_can_respond(self, obj):
+        # The legacy matched-only endpoint guarantees eligibility; the new
+        # marketplace endpoint annotates this value using the same subquery.
+        return bool(getattr(obj, "can_respond", True))
+
+    def get_description(self, obj):
+        return _redact_marketplace_contact_details(obj.description)
+
+    def get_additional_details(self, obj):
+        return _redact_marketplace_contact_details(obj.additional_details)
+
+    def get_preferred_time_note(self, obj):
+        return _redact_marketplace_contact_details(obj.preferred_time_note)
+
+    category_name = serializers.CharField(source="category.name", read_only=True, allow_null=True)
     service_name = serializers.CharField(
         source="service.name", read_only=True, allow_null=True
     )
@@ -354,6 +398,8 @@ class ArtisanMatchedServiceRequestSerializer(serializers.ModelSerializer):
             "description",
             "additional_details",
             "age_seconds",
+            "status",
+            "can_respond",
             "created_at",
             "updated_at",
         ]
@@ -763,6 +809,9 @@ class ArtisanServiceSerializer(serializers.ModelSerializer):
 
 
 class ArtisanDiscoverySerializer(serializers.ModelSerializer):
+    completion_rate = serializers.SerializerMethodField()
+    cancellation_rate = serializers.SerializerMethodField()
+    completed_services_count = serializers.SerializerMethodField()
     user_id = serializers.IntegerField(
         source="user.id",
         read_only=True,
@@ -793,6 +842,7 @@ class ArtisanDiscoverySerializer(serializers.ModelSerializer):
             "average_rating",
             "completion_rate",
             "cancellation_rate",
+            "completed_services_count",
             "profile_status",
             "verification_status",
             "services",
@@ -800,6 +850,25 @@ class ArtisanDiscoverySerializer(serializers.ModelSerializer):
 
     def get_name(self, obj):
         return obj.user.get_full_name()
+
+    def _booking_performance(self, obj):
+        from profiles.performance import artisan_booking_performance
+
+        cache = getattr(self, "_booking_performance_cache", None)
+        if cache is None:
+            cache = self._booking_performance_cache = {}
+        if obj.pk not in cache:
+            cache[obj.pk] = artisan_booking_performance(obj)
+        return cache[obj.pk]
+
+    def get_completion_rate(self, obj):
+        return self._booking_performance(obj)["completion_rate"]
+
+    def get_cancellation_rate(self, obj):
+        return self._booking_performance(obj)["cancellation_rate"]
+
+    def get_completed_services_count(self, obj):
+        return int(self._booking_performance(obj)["completed_count"] or 0)
 
     def get_services(self, obj):
         services = getattr(
